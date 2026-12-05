@@ -54,10 +54,7 @@
     return (
       <div>
         <h1>Configuration</h1>
-        <p className="preview-note">
-          Administrative page. Saved values are stored by the backend, but the running detector
-          does not reload them yet. Login is out of scope, so this page is not protected.
-        </p>
+
 
         <form onSubmit={save}>
           {CONFIG_SECTIONS.map((section) => (
@@ -80,10 +77,7 @@
         </form>
 
         <h2>Data sources</h2>
-        <p className="muted">
-          Capture and flow files in the platform's data folder. They are imported with the
-          command-line tools (see README).
-        </p>
+       
         {sources.error && <p className="error">Could not load sources: {sources.error.message}</p>}
         {sources.loading && <p>Loading…</p>}
         {sources.data?.length > 0 && (
