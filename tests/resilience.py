@@ -1,0 +1,194 @@
+import argparse
+import json
+import subprocess
+import sys
+import time
+import uuid
+
+from common import (DATA, Report, api, compose, ensure_pcap, group_lag, log, logs_since,
+                    iso_now, publish_file, scalar, service_containers, stack_up, stream_pcap,
+                    tool, wait_until)
+
+FLOWS_FILE = DATA / "stream" / "test_attacks.flows.jsonl"
+DETECTOR_GROUP = "netguard-detector"
+PERSIST_GROUP = "netguard-persistence-group"
+
+
+def flow_count():
+    return int(scalar("SELECT COUNT(*) FROM flows") or 0)
+
+
+def persisted_after(before, expected, timeout):
+    t0 = time.monotonic()
+    got = wait_until(lambda: flow_count() - before >= expected, timeout)
+    return bool(got), flow_count() - before, time.monotonic() - t0
+
+
+def running(service):
+    res = compose("ps", "--status", "running", "-q", service, check=False)
+    return len(res.stdout.split())
+
+
+def r1_consumer_instance_killed(report, pcap, timeout):
+    ids = service_containers("consumer")
+    if len(ids) < 2:
+        report.add("RES-01", "Consumer instance failure", "needs >= 2 consumers", "-",
+                   f"{len(ids)} consumer(s)", False, "set CONSUMER_REPLICAS >= 2")
+        return
+    victim = ids[0]
+    subprocess.run(["docker", "kill", victim], capture_output=True)
+    log(f"Killed consumer container {victim[:12]}")
+    before = flow_count()
+    published, _ = stream_pcap(pcap)
+    ok, n, secs = persisted_after(before, published, timeout)
+    status, _ = api("/health")
+    report.add("RES-01", "One consumer instance killed (NFR03, NFR04)",
+               "docker kill 1 of 2 consumers, then publish PCAP",
+               f"remaining instance persists all {published} flows, API up",
+               f"{n}/{published} flows in {secs:.0f}s, API {status}", ok and status == 200)
+    compose("up", "-d", "--wait", "consumer", timeout=300)
+
+
+def r2_detector_down(report, pcap, timeout):
+    compose("stop", "detector")
+    before = flow_count()
+    published, _ = stream_pcap(pcap)
+    ok, n, secs = persisted_after(before, published, timeout)
+    status, _ = api("/health")
+    report.add("RES-02", "Detector down - rest of platform keeps working (NFR04)",
+               "docker compose stop detector, publish PCAP",
+               "flows persisted, API healthy", f"{n}/{published} flows, API {status}",
+               ok and status == 200)
+    lag_down = group_lag(DETECTOR_GROUP)
+    since = iso_now()
+    compose("start", "detector")
+    caught_up = wait_until(lambda: group_lag(DETECTOR_GROUP) == 0, timeout, 3)
+    det = wait_until(lambda: "DETECTION" in logs_since("detector", since), timeout, 3)
+    report.add("RES-03", "Detector restart catches up on backlog (NFR04)",
+               f"backlog of {lag_down} flows while stopped, then start",
+               "consumer lag returns to 0 and detections are emitted",
+               f"lag={group_lag(DETECTOR_GROUP)}, detections after restart: {'yes' if det else 'no'}",
+               bool(caught_up) and bool(det))
+
+
+def r3_kafka_restart(report, pcap, timeout):
+    compose("restart", "kafka", timeout=300)
+    wait_until(lambda: "healthy" in compose("ps", "kafka", check=False).stdout, 120, 3)
+    time.sleep(5)
+    before = flow_count()
+    try:
+        published, _ = stream_pcap(pcap)
+    except RuntimeError as e:
+        report.add("RES-04", "Broker restart (NFR04)", "docker compose restart kafka",
+                   "clients reconnect, flows persisted", f"publish failed: {e}", False)
+        return
+    ok, n, secs = persisted_after(before, published, timeout)
+    lag_ok = wait_until(lambda: group_lag(DETECTOR_GROUP) == 0, timeout, 3)
+    report.add("RES-04", "Broker restart (NFR04)", "docker compose restart kafka, publish PCAP",
+               "consumers and detector reconnect, all flows processed",
+               f"{n}/{published} flows persisted in {secs:.0f}s, detector lag={group_lag(DETECTOR_GROUP)}",
+               ok and bool(lag_ok))
+
+
+def r4_db_restart(report, pcap, timeout):
+    compose("restart", "db", timeout=300)
+    wait_until(lambda: "healthy" in compose("ps", "db", check=False).stdout, 120, 3)
+    before = flow_count()
+    published, _ = stream_pcap(pcap)
+    ok, n, secs = persisted_after(before, published, timeout)
+    status, _ = api("/health")
+    report.add("RES-05", "Database restart (NFR04)", "docker compose restart db, publish PCAP",
+               "consumers reconnect, all flows persisted, API healthy",
+               f"{n}/{published} flows persisted, API {status}", ok and status == 200,
+               "" if ok else "see consumer logs")
+
+
+def r5_duplicate_detection(report, timeout):
+    det_id = f"test-dup-{uuid.uuid4().hex[:12]}"
+    record = {
+        "detectionId": det_id,
+        "timestamp": iso_now(),
+        "type": "PORT_SCAN",
+        "sourceIp": "198.51.100.7",
+        "destinationIp": "198.51.100.8",
+        "windowStartUnixUs": int(time.time()) * 1_000_000,
+        "windowSeconds": 10,
+        "detectionMethods": ["rule"],
+        "score": 1.5,
+        "evidence": {"uniqueDstPorts": 30, "connectionAttempts": 30},
+        "thresholds": {"uniqueDstPorts": 20},
+        "input": {"file": "resilience-test"},
+    }
+    compose(*tool("/tests/tools/kafka_produce.py", "detections", "--repeat", "2"),
+            input_text=json.dumps(record) + "\n")
+    q_det = f"SELECT COUNT(*) FROM detections WHERE id = '{det_id}'"
+    q_alert = "SELECT COUNT(*) FROM alerts WHERE source_ip = '198.51.100.7' AND destination_ip = '198.51.100.8'"
+    wait_until(lambda: int(scalar(q_det) or 0) >= 1, timeout)
+    time.sleep(5)
+    dets = int(scalar(q_det) or 0)
+    alerts = int(scalar(q_alert) or 0)
+    report.add("RES-06", "Duplicate detection message", "same detection published twice to 'detections'",
+               "1 detection, 1 alert", f"{dets} detection(s), {alerts} alert(s)",
+               dets == 1 and alerts == 1,
+               "" if alerts <= 1 else "consumer.py inserts a new alert for every redelivered detection")
+
+
+def r6_delayed_flows(report, timeout):
+    if not FLOWS_FILE.exists():
+        report.add("RES-07", "Delayed messages", "needs data/stream/test_attacks.flows.jsonl", "-",
+                   "missing", False)
+        return
+    early, late = [], []
+    for line in FLOWS_FILE.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        f = json.loads(line)["flow"]
+        if f["source_ip"] == "192.168.1.77" and f["destination_ip"] == "10.0.0.5":
+            late.append(line)
+        else:
+            early.append(line)
+    out = DATA / "resilience"
+    out.mkdir(exist_ok=True)
+    (out / "early.jsonl").write_text("\n".join(early) + "\n", encoding="utf-8")
+    (out / "late.jsonl").write_text("\n".join(late) + "\n", encoding="utf-8")
+    compose("restart", "detector")
+    publish_file("resilience/early.jsonl")
+    time.sleep(10)
+    since = iso_now()
+    n = publish_file("resilience/late.jsonl")
+    hit = wait_until(lambda: "DETECTION BRUTE_FORCE 192.168.1.77" in logs_since("detector", since), timeout, 3)
+    report.add("RES-07", "Delayed messages", f"brute-force flows ({n}) sent 10 s after the rest",
+               "BRUTE_FORCE still detected from late flows",
+               "detected" if hit else "not detected", bool(hit))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="NetGuard resilience tests (NFR04)")
+    parser.add_argument("--timeout", type=int, default=90)
+    args = parser.parse_args()
+
+    report = Report("resilience", "NetGuard - Resilience tests")
+    stack_up()
+    pcap = ensure_pcap()
+    steps = [
+        ("consumer instance killed", lambda: r1_consumer_instance_killed(report, pcap, args.timeout)),
+        ("detector down", lambda: r2_detector_down(report, pcap, args.timeout)),
+        ("kafka restart", lambda: r3_kafka_restart(report, pcap, args.timeout)),
+        ("db restart", lambda: r4_db_restart(report, pcap, args.timeout)),
+        ("duplicate detection", lambda: r5_duplicate_detection(report, args.timeout)),
+        ("delayed flows", lambda: r6_delayed_flows(report, args.timeout)),
+    ]
+    for name, step in steps:
+        try:
+            step()
+        except Exception as e:
+            report.add("RES-ERR", name, "-", "completes", f"aborted: {e}", False)
+            compose("up", "-d", "--wait", check=False, timeout=600)
+    compose("up", "-d", "--wait", check=False, timeout=600)
+    report.note("Each scenario publishes test_attacks.pcap again, so the flows table grows by ~1.6k rows per scenario.")
+    ok = report.write()
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

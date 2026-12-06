@@ -1068,6 +1068,7 @@ CMakeUserPresets.json
 # Environment & secrets
 .env
 .env.*
+!.env.example
 
 # Python virtual environments
 venv/
@@ -1077,3 +1078,5 @@ venv/
 *.pcap
 *.pcapng
 stream/
+
+*:Zone.Identifier

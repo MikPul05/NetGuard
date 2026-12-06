@@ -1,6 +1,15 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-database-url: &database-url "postgresql://${POSTGRES_USER:-netguard_user}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing - copy .env.example to .env}@db:5432/${POSTGRES_DB:-netguard_db}"
+
 x-netguard: &netguard
   build: .
   image: netguard:latest
+  logging: *logging
   # Run as your host user so result files in ./data are not owned by root.
   # On Linux: export UID GID (or put them in .env) if yours differ from 1000.
   user: "${UID:-1000}:${GID:-1000}"
@@ -14,6 +23,7 @@ services:
   kafka:
     image: apache/kafka:3.9.1
     hostname: kafka
+    logging: *logging
     ports:
       - "9094:9094"   # access from the host (WSL/Windows): localhost:9094
     environment:
@@ -39,10 +49,12 @@ services:
       timeout: 10s
       retries: 20
       start_period: 10s
+    restart: unless-stopped
 
   # Creates the topics once Kafka is up, then exits.
   kafka-init:
     image: apache/kafka:3.9.1
+    logging: *logging
     depends_on:
       kafka:
         condition: service_healthy
@@ -59,6 +71,7 @@ services:
   # Web UI to browse topics and messages: http://localhost:8080
   kafka-ui:
     image: provectuslabs/kafka-ui:v0.7.2
+    logging: *logging
     ports:
       - "8080:8080"
     environment:
@@ -67,6 +80,7 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+    restart: unless-stopped
 
   # --- Streaming detector: topic "flows" -> engine -> topic "detections" ----
   detector:
@@ -82,24 +96,26 @@ services:
     <<: *netguard
     command: ["help"]
     profiles: ["cli"]
-    
+
   db:
     image: postgres:15-alpine
     container_name: netguard_db
+    logging: *logging
     environment:
-      POSTGRES_USER: netguard_user
-      POSTGRES_PASSWORD: netguard_password
-      POSTGRES_DB: netguard_db
+      POSTGRES_USER: ${POSTGRES_USER:-netguard_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing - copy .env.example to .env}
+      POSTGRES_DB: ${POSTGRES_DB:-netguard_db}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U netguard_user -d netguard_db"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
   api:
     build:
@@ -107,11 +123,12 @@ services:
       dockerfile: Dockerfile
     image: netguard-backend:latest
     container_name: netguard_api
+    logging: *logging
     volumes:
       - ./backend:/app
       - ./data:/data:ro
     environment:
-      DATABASE_URL: postgresql://netguard_user:netguard_password@db:5432/netguard_db
+      DATABASE_URL: *database-url
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_HOST: kafka
       KAFKA_PORT: "9092"
@@ -135,13 +152,15 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     image: netguard-backend:latest
-    container_name: netguard_consumer
+    logging: *logging
     command: ["python", "-u", "consumer.py"]
+    deploy:
+      replicas: ${CONSUMER_REPLICAS:-2}
     volumes:
       - ./backend:/app
     environment:
       PYTHONUNBUFFERED: "1"
-      DATABASE_URL: postgresql://netguard_user:netguard_password@db:5432/netguard_db
+      DATABASE_URL: *database-url
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       DETECTIONS_TOPIC: detections
     depends_on:
@@ -156,11 +175,12 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     image: netguard-backend:latest
+    logging: *logging
     command: ["python", "seed.py"]
     volumes:
       - ./backend:/app
     environment:
-      DATABASE_URL: postgresql://netguard_user:netguard_password@db:5432/netguard_db
+      DATABASE_URL: *database-url
     depends_on:
       db:
         condition: service_healthy
@@ -173,6 +193,7 @@ services:
       dockerfile: Dockerfile
     image: netguard-frontend:latest
     container_name: netguard_frontend
+    logging: *logging
     volumes:
       - ./frontend:/app
       - /app/node_modules

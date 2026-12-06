@@ -131,3 +131,56 @@ Current limitations:
 - Run a single `detector` instance for now. Flows are keyed by source IP, so with several instances each one would only see part of the traffic per destination (DoS rule).
 - Offsets are committed after each run; after a restart the history buffer starts empty, so windows in progress at the time of the restart may be missed.
 - The importer still writes JSONL first and `publish` sends it to Kafka; a native Kafka producer in C++ (librdkafka) can replace that step later.
+
+## Deployment (full platform)
+
+Requirements: Docker with Compose v2 (Docker Desktop on Windows/macOS, WSL integration enabled on WSL), Python 3.10+ on the host for the test scripts.
+
+```bash
+cp .env.example .env          # set POSTGRES_PASSWORD; .env is never committed
+docker compose up -d --build --wait
+```
+
+| Service | URL / role |
+|---|---|
+| `frontend` | dashboard: http://localhost:5173 |
+| `api` | REST API: http://localhost:5000 (`/health`) |
+| `kafka-ui` | broker UI: http://localhost:8080 |
+| `db` | PostgreSQL 15, `localhost:5432`, schema from `backend/init.sql` |
+| `consumer` | persists `flows` and `detections` into PostgreSQL; `CONSUMER_REPLICAS` instances (default 2) in one consumer group |
+| `detector` | streaming detection engine (single instance, see limitations above) |
+
+Stop: `docker compose down` (data kept) or `docker compose down -v` (database and Kafka data deleted).
+
+## Configuration
+
+| Where | What |
+|---|---|
+| `.env` | database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), `CONSUMER_REPLICAS` |
+| `detection_engine/config.toml` | detection rules, time windows, statistical method thresholds |
+| `docker-compose.yml` | ports, service dependencies, restart policies, log rotation (10 MB x 3 files per container) |
+
+## Demo
+
+```bash
+docker compose up -d --build --wait
+cp detection_engine/sample_data/test_attacks.pcap data/
+docker compose run --rm netguard stream test_attacks.pcap
+```
+
+After a few seconds the dashboard shows the detected port scan, brute force, DoS and anomaly alerts.
+Sample data without Kafka: `docker compose run --rm seed`.
+
+## Testing
+
+All test scripts run from the repository root and write a report to `tests/reports/` with the columns
+test case / conditions / expected result / actual result / PASS-FAIL / comments.
+
+| Command | Covers | Notes |
+|---|---|---|
+| `python3 tests/e2e.py` | system test: PCAP -> broker -> detection -> database -> API -> dashboard, F01-F15 checks, detection quality metrics | **wipes local data** (`down -v`); use `--no-reset` to keep it |
+| `python3 tests/resilience.py` | NFR03/NFR04: killed consumer instance, detector down/restart, Kafka restart, DB restart, duplicate and delayed messages | stack must be startable; adds test rows to the database |
+| `python3 tests/perf.py` | NFR01/NFR02: 5000 flows/s for 300 s, detector throughput, p95 latency, CPU and memory per container | `--rate`, `--duration`, `--drain`, `--mem-abort-mb`; raw samples saved as CSV |
+| `python3 tests/security.py` | NFR06 / sec. 12: authentication, operator vs admin authorization, input validation, SQL injection, rate limiting, login brute force, CORS, secrets in the repo, pip-audit and npm audit | demo credentials overridable with `NETGUARD_ADMIN_USER/PASSWORD`, `NETGUARD_OPERATOR_USER/PASSWORD`; `--skip-audit` offline; restores `backend/config.toml` |
+| `python3 tests/trace.py [detection_id]` | NFR08/F15: follows one detection from input through detector and consumer logs to the stored alert | defaults to the latest detection |
+| `python3 backend/tests/smoke_test.py` | quick check that every API endpoint answers | |
