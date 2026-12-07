@@ -77,7 +77,7 @@
         </form>
 
         <h2>Data sources</h2>
-       
+
         {sources.error && <p className="error">Could not load sources: {sources.error.message}</p>}
         {sources.loading && <p>Loading…</p>}
         {sources.data?.length > 0 && (
