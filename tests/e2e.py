@@ -22,7 +22,7 @@ def check_services(report):
     states = {}
     for c in items:
         states.setdefault(c["Service"], []).append(c)
-    expected = ["kafka", "kafka-init", "kafka-ui", "db", "api", "consumer", "detector", "frontend"]
+    expected = ["kafka", "kafka-init", "kafka-ui", "db", "api", "consumer", "detector", "detector-dst", "frontend"]
     bad = []
     for svc in expected:
         cs = states.get(svc, [])
@@ -33,11 +33,14 @@ def check_services(report):
         if not ok:
             bad.append(svc)
     consumers = len(states.get("consumer", []))
+    detectors = len(states.get("detector", []))
     report.add("E2E-01", "All services start", "docker compose up -d --wait",
                "all services running/healthy, kafka-init exited 0",
                "OK" if not bad else f"problems: {', '.join(bad)}", not bad)
     report.add("E2E-02", "Consumer runs in multiple instances (NFR03)", "CONSUMER_REPLICAS from .env",
                ">= 2 consumer containers", f"{consumers} running", consumers >= 2)
+    report.add("E2E-02b", "Detector runs in multiple instances (NFR03)", "DETECTOR_REPLICAS from .env",
+               ">= 2 detector containers + detector-dst", f"{detectors} running", detectors >= 2)
 
 
 def check_infra(report):
@@ -192,7 +195,7 @@ def main():
     try:
         stack_up(fresh=not args.no_reset)
         if args.no_reset:
-            compose("restart", "detector")
+            compose("restart", "detector", "detector-dst")
         check_services(report)
         check_infra(report)
         since = run_pipeline(report, args.timeout)

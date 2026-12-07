@@ -86,6 +86,24 @@ services:
   detector:
     <<: *netguard
     command: ["stream-detect", "--out", "stream/detections.jsonl"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      NETGUARD_DETECTOR_SCOPE: source
+      NETGUARD_CONSUMER_GROUP: netguard-detector
+    deploy:
+      replicas: ${DETECTOR_REPLICAS:-2}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  detector-dst:
+    <<: *netguard
+    command: ["stream-detect", "--out", "stream/detections-dst.jsonl"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      NETGUARD_DETECTOR_SCOPE: destination
+      NETGUARD_CONSUMER_GROUP: netguard-detector-dst
     depends_on:
       kafka-init:
         condition: service_completed_successfully

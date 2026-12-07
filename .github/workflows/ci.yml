@@ -38,6 +38,36 @@ jobs:
       - run: npm run lint
       - run: npm run build
 
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pytest
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest
+      - name: Detection engine unit tests
+        working-directory: detection_engine
+        run: |
+          ../.venv/bin/pytest -v -p no:cacheprovider --junitxml=../unit-results.xml
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+          r = ET.parse("unit-results.xml").getroot()
+          s = r if r.tag == "testsuite" else r.find("testsuite")
+          print(f"## Unit tests: {s.get('tests')} run, {s.get('failures')} failed, "
+                f"{s.get('errors')} errors, {s.get('skipped')} skipped")
+          EOF
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: unit-results
+          path: unit-results.xml
+          if-no-files-found: ignore
+
   system:
     name: System, resilience and security tests
     runs-on: ubuntu-latest

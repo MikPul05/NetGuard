@@ -5,12 +5,17 @@ import sys
 import time
 import uuid
 
-from common import (DATA, Report, api, compose, ensure_pcap, group_lag, log, logs_since,
+from common import (DATA, Report, api, compose, ensure_pcap, group_assignment, group_lag, log, logs_since,
                     iso_now, publish_file, scalar, service_containers, stack_up, stream_pcap,
                     tool, wait_until)
 
 FLOWS_FILE = DATA / "stream" / "test_attacks.flows.jsonl"
-DETECTOR_GROUP = "netguard-detector"
+DETECTOR_GROUPS = ("netguard-detector", "netguard-detector-dst")
+
+
+def detector_lag():
+    lags = [group_lag(g) for g in DETECTOR_GROUPS]
+    return None if any(l is None for l in lags) else max(lags)
 PERSIST_GROUP = "netguard-persistence-group"
 
 
@@ -49,25 +54,47 @@ def r1_consumer_instance_killed(report, pcap, timeout):
     compose("up", "-d", "--wait", "consumer", timeout=300)
 
 
+def r1b_detector_instance_killed(report, pcap, timeout):
+    ids = service_containers("detector")
+    if len(ids) < 2:
+        report.add("RES-08", "Detector instance failure", "needs >= 2 detector instances", "-",
+                   f"{len(ids)} detector(s)", False, "set DETECTOR_REPLICAS >= 2")
+        return
+    victim = ids[0]
+    subprocess.run(["docker", "kill", victim], capture_output=True)
+    log(f"Killed detector container {victim[:12]}")
+    stream_pcap(pcap)
+    taken_over = wait_until(lambda: (lambda m: len(m) == 1 and sum(m.values()) == 3)(
+        group_assignment("netguard-detector")), timeout, 3)
+    drained = wait_until(lambda: detector_lag() == 0, timeout, 3)
+    members = group_assignment("netguard-detector")
+    report.add("RES-08", "One detector instance killed (NFR03, NFR04)",
+               "docker kill 1 of 2 detector instances, then publish PCAP",
+               "surviving instance takes over all 3 partitions and processes the backlog",
+               f"partitions per instance: {list(members.values())}, lag={detector_lag()}",
+               bool(taken_over) and bool(drained))
+    compose("up", "-d", "--wait", "detector", timeout=300)
+
+
 def r2_detector_down(report, pcap, timeout):
-    compose("stop", "detector")
+    compose("stop", "detector", "detector-dst")
     before = flow_count()
     published, _ = stream_pcap(pcap)
     ok, n, secs = persisted_after(before, published, timeout)
     status, _ = api("/health")
-    report.add("RES-02", "Detector down - rest of platform keeps working (NFR04)",
-               "docker compose stop detector, publish PCAP",
+    report.add("RES-02", "Detection down - rest of platform keeps working (NFR04)",
+               "docker compose stop detector detector-dst, publish PCAP",
                "flows persisted, API healthy", f"{n}/{published} flows, API {status}",
                ok and status == 200)
-    lag_down = group_lag(DETECTOR_GROUP)
+    lag_down = detector_lag()
     since = iso_now()
-    compose("start", "detector")
-    caught_up = wait_until(lambda: group_lag(DETECTOR_GROUP) == 0, timeout, 3)
+    compose("start", "detector", "detector-dst")
+    caught_up = wait_until(lambda: detector_lag() == 0, timeout, 3)
     det = wait_until(lambda: "DETECTION" in logs_since("detector", since), timeout, 3)
     report.add("RES-03", "Detector restart catches up on backlog (NFR04)",
                f"backlog of {lag_down} flows while stopped, then start",
                "consumer lag returns to 0 and detections are emitted",
-               f"lag={group_lag(DETECTOR_GROUP)}, detections after restart: {'yes' if det else 'no'}",
+               f"lag={detector_lag()}, detections after restart: {'yes' if det else 'no'}",
                bool(caught_up) and bool(det))
 
 
@@ -83,10 +110,10 @@ def r3_kafka_restart(report, pcap, timeout):
                    "clients reconnect, flows persisted", f"publish failed: {e}", False)
         return
     ok, n, secs = persisted_after(before, published, timeout)
-    lag_ok = wait_until(lambda: group_lag(DETECTOR_GROUP) == 0, timeout, 3)
+    lag_ok = wait_until(lambda: detector_lag() == 0, timeout, 3)
     report.add("RES-04", "Broker restart (NFR04)", "docker compose restart kafka, publish PCAP",
                "consumers and detector reconnect, all flows processed",
-               f"{n}/{published} flows persisted in {secs:.0f}s, detector lag={group_lag(DETECTOR_GROUP)}",
+               f"{n}/{published} flows persisted in {secs:.0f}s, detector lag={detector_lag()}",
                ok and bool(lag_ok))
 
 
@@ -172,6 +199,7 @@ def main():
     pcap = ensure_pcap()
     steps = [
         ("consumer instance killed", lambda: r1_consumer_instance_killed(report, pcap, args.timeout)),
+        ("detector instance killed", lambda: r1b_detector_instance_killed(report, pcap, args.timeout)),
         ("detector down", lambda: r2_detector_down(report, pcap, args.timeout)),
         ("kafka restart", lambda: r3_kafka_restart(report, pcap, args.timeout)),
         ("db restart", lambda: r4_db_restart(report, pcap, args.timeout)),

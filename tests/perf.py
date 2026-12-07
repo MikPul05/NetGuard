@@ -9,7 +9,12 @@ import time
 from common import (DATA, REPORTS, Report, compose, compose_bg, group_lag, log, stack_up,
                     topic_end_offsets, tool)
 
-DETECTOR_GROUP = "netguard-detector"
+DETECTOR_GROUPS = ("netguard-detector", "netguard-detector-dst")
+
+
+def detector_lag():
+    lags = [group_lag(g) for g in DETECTOR_GROUPS]
+    return None if any(l is None for l in lags) else max(lags)
 PERSIST_GROUP = "netguard-persistence-group"
 PERF_DIR = DATA / "perf"
 
@@ -73,10 +78,16 @@ def main():
     parser.add_argument("--mem-abort-mb", type=int, default=4096,
                         help="stop the load if any container uses more memory than this")
     parser.add_argument("--no-up", action="store_true", help="do not run docker compose up first")
+    parser.add_argument("--keep-detector-state", action="store_true",
+                        help="do not restart the detectors before the load (default: restart for a clean baseline)")
     args = parser.parse_args()
 
     if not args.no_up:
         stack_up()
+    if not args.keep_detector_state:
+        log("Restarting detectors (clean state and statistical baseline)")
+        compose("restart", "detector", "detector-dst", timeout=300)
+        time.sleep(10)
     PERF_DIR.mkdir(parents=True, exist_ok=True)
     for f in ("generator.json", "detections.json"):
         (PERF_DIR / f).unlink(missing_ok=True)
@@ -106,7 +117,7 @@ def main():
         sample = {
             "t": now - t0,
             "flows_offset": topic_end_offsets("flows"),
-            "detector_lag": group_lag(DETECTOR_GROUP),
+            "detector_lag": detector_lag(),
             "persist_lag": group_lag(PERSIST_GROUP),
         }
         for name, (cpu, mem) in stats.items():
@@ -166,7 +177,7 @@ def main():
     report.add("PERF-02", "NFR01 throughput: detector", f"{args.rate} flows/s for {args.duration}s",
                f">= {args.rate} flows/s processed, backlog stays < 3 s of input",
                f"{(rate_det or 0):,.0f} flows/s processed, max backlog {max_lag}, backlog at end {lag_end}, "
-               f"drained {'after ' + format(drained_at - rel_end, '.0f') + 's' if drained_at else 'no'}",
+               f"drained {'after ' + format(max(0, drained_at - rel_end), '.0f') + 's' if drained_at is not None else 'no'}",
                keeps_up and not aborted)
 
     lat = []

@@ -171,6 +171,18 @@ def group_lag(group):
     return lag if found else None
 
 
+def group_assignment(group, topic="flows"):
+    res = compose("exec", "-T", "kafka", f"{KAFKA_BIN}/kafka-consumer-groups.sh",
+                  "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
+                  check=False, timeout=60)
+    members = {}
+    for line in res.stdout.splitlines():
+        cols = line.split()
+        if len(cols) >= 7 and cols[0] == group and cols[1] == topic and cols[6] != "-":
+            members[cols[6]] = members.get(cols[6], 0) + 1
+    return members
+
+
 def service_containers(service):
     res = compose("ps", "-q", service, check=False)
     return [c for c in res.stdout.split() if c]
