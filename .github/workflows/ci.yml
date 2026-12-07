@@ -36,23 +36,36 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
+      - name: Install coverage provider matching vitest
+        run: npm i --no-save --no-audit --no-fund "@vitest/coverage-v8@$(node -p "require('vitest/package.json').version")"
       - name: Unit and component tests
-        run: npm test -- --reporter=default --reporter=junit --outputFile.junit=../frontend-results.xml
+        run: >-
+          npm test -- --reporter=default --reporter=junit --outputFile.junit=../frontend-results.xml
+          --coverage --coverage.provider=v8 --coverage.reporter=text --coverage.reporter=json-summary
+          --coverage.reportsDirectory=../coverage-frontend
       - name: Test summary
         if: always()
         working-directory: .
         run: |
-          [ -f frontend-results.xml ] || exit 0
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
           import xml.etree.ElementTree as ET
-          r = ET.parse("frontend-results.xml").getroot()
-          print(f"## Frontend tests: {r.get('tests')} run, {r.get('failures')} failed, {r.get('errors')} errors")
+          if os.path.exists("frontend-results.xml"):
+              r = ET.parse("frontend-results.xml").getroot()
+              print(f"## Frontend tests: {r.get('tests')} run, {r.get('failures')} failed, {r.get('errors')} errors")
+          if os.path.exists("coverage-frontend/coverage-summary.json"):
+              t = json.load(open("coverage-frontend/coverage-summary.json"))["total"]
+              print("\n| Coverage | % |\n|---|---|")
+              for k in ("statements", "branches", "functions", "lines"):
+                  print(f"| {k} | {t[k]['pct']} |")
           EOF
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: frontend-results
-          path: frontend-results.xml
+          path: |
+            frontend-results.xml
+            coverage-frontend/
           if-no-files-found: ignore
       - run: npm run build
 
@@ -64,26 +77,83 @@ jobs:
       - name: Install pytest
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q pytest
+          .venv/bin/pip install -q pytest pytest-cov
+          printf '[run]\nomit = tests/*\n' > coveragerc
       - name: Detection engine unit tests
         working-directory: detection_engine
-        run: |
+        env:
+          COVERAGE_RCFILE: ../coveragerc
+        run: >-
           ../.venv/bin/pytest -v -p no:cacheprovider --junitxml=../unit-results.xml
+          --cov=. --cov-report=term --cov-report=json:../coverage-detection.json
       - name: Test summary
         if: always()
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
           import xml.etree.ElementTree as ET
           r = ET.parse("unit-results.xml").getroot()
           s = r if r.tag == "testsuite" else r.find("testsuite")
           print(f"## Unit tests: {s.get('tests')} run, {s.get('failures')} failed, "
                 f"{s.get('errors')} errors, {s.get('skipped')} skipped")
+          if os.path.exists("coverage-detection.json"):
+              cov = json.load(open("coverage-detection.json"))
+              core = ["windows.py", "rules.py", "statistical.py", "combiner.py", "engine.py",
+                      "config_loader.py", "flow_reader.py"]
+              print("\n| Module | Coverage | Target 75 % |\n|---|---|---|")
+              for name in core:
+                  f = cov["files"].get(name)
+                  if f:
+                      pct = f["summary"]["percent_covered"]
+                      print(f"| {name} | {pct:.0f} % | {'PASS' if pct >= 75 else 'FAIL'} |")
+              print(f"| **total (incl. CLI scripts)** | {cov['totals']['percent_covered']:.0f} % | |")
           EOF
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: unit-results
-          path: unit-results.xml
+          path: |
+            unit-results.xml
+            coverage-detection.json
+          if-no-files-found: ignore
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: gitleaks - current files
+        continue-on-error: true
+        run: >-
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --no-git --source /repo
+          --config /repo/.gitleaks.toml --redact --no-banner --report-format json --report-path /repo/gitleaks-files.json
+      - name: gitleaks - git history
+        continue-on-error: true
+        run: >-
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --source /repo
+          --config /repo/.gitleaks.toml --redact --no-banner --report-format json --report-path /repo/gitleaks-history.json
+      - name: Scan summary
+        if: always()
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          print("## Secret scan (gitleaks)\n\n| Scope | Findings | Files |\n|---|---|---|")
+          for scope, path in (("current files", "gitleaks-files.json"), ("git history", "gitleaks-history.json")):
+              found = json.load(open(path)) if os.path.exists(path) else None
+              if found is None:
+                  print(f"| {scope} | scan failed | |")
+                  continue
+              files = sorted({f["File"].replace("/repo/", "") for f in found})
+              print(f"| {scope} | {len(found)} | {', '.join(files[:10])} |")
+          EOF
+          python3 -c "import json,sys; sys.exit(1 if json.load(open('gitleaks-files.json')) else 0)" || echo "::warning::Secrets found in current files - see the job summary"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: secret-scan
+          path: gitleaks-*.json
           if-no-files-found: ignore
 
   system:

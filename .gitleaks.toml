@@ -1,0 +1,11 @@
+title = "NetGuard secret scan"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "postgres-url-with-password"
+description = "PostgreSQL connection URL with an inline password"
+regex = '''postgres(?:ql)?://[^:/\s"']+:([^@\s"'$]+)@'''
+secretGroup = 1
+keywords = ["postgres"]

@@ -184,5 +184,9 @@ test case / conditions / expected result / actual result / PASS-FAIL / comments.
 | `python3 tests/perf.py` | NFR01/NFR02: 5000 flows/s for 300 s, detector throughput, p95 latency, CPU and memory per container | `--rate`, `--duration`, `--drain`, `--mem-abort-mb`; raw samples saved as CSV |
 | `python3 tests/security.py` | NFR06 / sec. 12: authentication, operator vs admin authorization, input validation, SQL injection, rate limiting, login brute force, CORS, secrets in the repo, pip-audit and npm audit | demo credentials overridable with `NETGUARD_ADMIN_USER/PASSWORD`, `NETGUARD_OPERATOR_USER/PASSWORD`; `--skip-audit` offline; restores `backend/config.toml` |
 | `cd detection_engine && pytest` | NFR07: unit tests of windows, rules, statistical method, combiner, config loader | needs `pip install pytest`; also run in CI |
+| `cd frontend && npm test` | NFR07: dashboard unit and component tests (vitest) | also run in CI |
+| `docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --no-git --source /repo --config /repo/.gitleaks.toml` | TC-31: secret scan (default gitleaks rules + PostgreSQL URLs with inline passwords) | also run in CI on files and git history |
+
+CI (`.github/workflows/ci.yml`) runs on every push and pull request: frontend lint, tests with coverage and build; detection unit tests with coverage per core module (Test Plan target 75 %); secret scan; system, resilience and security tests on the full Compose stack. The performance test runs on demand (Actions -> CI -> Run workflow -> `perf`). Every test report records the hardware and Docker resources it ran on.
 | `python3 tests/trace.py [detection_id]` | NFR08/F15: follows one detection from input through detector and consumer logs to the stored alert | defaults to the latest detection |
 | `python3 backend/tests/smoke_test.py` | quick check that every API endpoint answers | |

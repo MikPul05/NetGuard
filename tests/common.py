@@ -205,6 +205,29 @@ def git_commit():
     return res.stdout.strip() + (" (uncommitted changes)" if dirty else "")
 
 
+def environment():
+    info = {}
+    res = subprocess.run(["docker", "info", "--format", "{{json .}}"], capture_output=True, text=True)
+    try:
+        d = json.loads(res.stdout)
+        info["Docker"] = f"{d.get('ServerVersion')} on {d.get('OperatingSystem')}, kernel {d.get('KernelVersion')}"
+        info["Docker resources"] = f"{d.get('NCPU')} CPUs, {int(d.get('MemTotal', 0)) / 1024 ** 3:.1f} GB RAM"
+    except (json.JSONDecodeError, TypeError, ValueError):
+        info["Docker"] = "unknown"
+    try:
+        model = next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))
+        info["Host CPU"] = model
+    except (OSError, StopIteration):
+        pass
+    try:
+        mem_kb = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemTotal"))
+        info["Host RAM"] = f"{mem_kb / 1024 ** 2:.1f} GB"
+    except (OSError, StopIteration, ValueError):
+        pass
+    info["Python"] = sys.version.split()[0]
+    return info
+
+
 class Report:
     def __init__(self, name, title):
         self.name = name
@@ -237,6 +260,9 @@ class Report:
             f"- Date: {self.started.strftime('%Y-%m-%d %H:%M:%S')}",
             f"- Commit: {git_commit()}",
             f"- Result: {passed} PASS, {failed} FAIL",
+        ]
+        lines += [f"- {k}: {v}" for k, v in environment().items()]
+        lines += [
             "",
             "| ID | Test case | Conditions | Expected result | Actual result | Status | Comments |",
             "|---|---|---|---|---|---|---|",

@@ -1083,3 +1083,8 @@ stream/
 
 frontend-results.xml
 unit-results.xml
+coverage-frontend/
+coverage-detection.json
+.coverage
+coveragerc
+gitleaks-*.json
