@@ -188,16 +188,42 @@ def main():
     flow_batch = []
     last_flush = time.monotonic()
 
-    while True:
-        records = consumer.poll(timeout_ms=200, max_records=BATCH_SIZE)
-        for _, messages in records.items():
-            for message in messages:
-                try:
-                    data = json.loads(message.value.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    continue
+    try:
+        while True:
+            records = consumer.poll(timeout_ms=200, max_records=BATCH_SIZE)
+            for _, messages in records.items():
+                for message in messages:
+                    try:
+                        data = json.loads(message.value.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
 
-                if message.topic == FLOWS_TOPIC:
-                    flow_batch.append(parse_flow_tuple(data))
-                elif message.topic == DETECTIONS_TOPIC:
-                    flush_
+                    if message.topic == FLOWS_TOPIC:
+                        flow_batch.append(parse_flow_tuple(data))
+                        if len(flow_batch) >= BATCH_SIZE:
+                            flush_flows(flow_batch, db_conn)
+                            last_flush = time.monotonic()
+
+                    elif message.topic == DETECTIONS_TOPIC:
+                        flush_flows(flow_batch, db_conn)
+                        last_flush = time.monotonic()
+                        with db_conn.cursor() as cur:
+                            persist_detection(data, cur)
+                        db_conn.commit()
+
+            # Flush remaining flows if the flush interval has elapsed
+            if flow_batch and (time.monotonic() - last_flush) >= FLUSH_INTERVAL_SEC:
+                flush_flows(flow_batch, db_conn)
+                last_flush = time.monotonic()
+
+    except KeyboardInterrupt:
+        print("[Worker] Shutting down consumer...")
+    finally:
+        if flow_batch:
+            flush_flows(flow_batch, db_conn)
+        consumer.close()
+        db_conn.close()
+
+
+if __name__ == "__main__":
+    main()
