@@ -1080,3 +1080,6 @@ venv/
 stream/
 
 *:Zone.Identifier
+
+frontend-results.xml
+unit-results.xml
