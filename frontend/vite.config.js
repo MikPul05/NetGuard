@@ -4,6 +4,11 @@ import { defineConfig } from 'vite'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  // unit + component tests (npm test)
+  test: {
+    environment: 'jsdom',
+    setupFiles: './src/setupTests.js',
+  },
   server: {
     proxy: {
       '/api': {
