@@ -21,7 +21,7 @@ window_seconds = 10
 [rules.port_scan]
 enabled = true
 min_unique_dst_ports = 20
-window_seconds = 60
+window_seconds = 10
 
 [statistical]
 baseline_seconds = 30
@@ -34,4 +34,4 @@ features = [
 ]
 min_std = 1
 window_seconds = 10
-z_threshold = 3
+z_threshold = 3.5

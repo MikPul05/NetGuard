@@ -6,11 +6,11 @@ import logging
 import os
 import signal
 import time
-import tomllib
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
-from streaming_detector import StreamingDetector, parse_flow_event
+from streaming_detector import SCOPES, StreamingDetector, parse_flow_event
+import config_loader
 
 log = logging.getLogger("netguard.stream_detect")
 
@@ -22,21 +22,30 @@ def main():
     parser.add_argument("--out-topic", default=os.environ.get("NETGUARD_DETECTIONS_TOPIC", "detections"))
     parser.add_argument("--group", default=os.environ.get("NETGUARD_CONSUMER_GROUP", "netguard-detector"))
     parser.add_argument("--config", required=True, help="detection config (config.toml)")
+    parser.add_argument("--config-url",
+                        default=os.environ.get("NETGUARD_CONFIG_URL", "http://api:5000/config/detection"))
+    parser.add_argument("--config-refresh", type=float,
+                        default=float(os.environ.get("NETGUARD_CONFIG_REFRESH", "15")))
+    parser.add_argument("--scope", choices=SCOPES, default=os.environ.get("NETGUARD_DETECTOR_SCOPE", "all"))
     parser.add_argument("--out", help="also append detections to this JSONL file")
-    parser.add_argument("--interval", type=float, default=2.0, help="seconds between detection runs")
+    parser.add_argument("--interval", type=float, default=0.5, help="seconds between detection runs")
     parser.add_argument("--idle-flush", type=float, default=5.0,
                         help="seconds without new flows after which open windows are flushed")
-    parser.add_argument("--history", type=int, default=180, help="seconds of event-time history kept")
-    parser.add_argument("--grace", type=int, default=5, help="event-time grace period for late flows")
+    parser.add_argument("--history", type=int, default=120, help="seconds of event-time history kept")
+    parser.add_argument("--grace", type=float, default=1, help="event-time grace period for late flows")
     args = parser.parse_args()
 
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    with open(args.config, "rb") as f:
-        config = tomllib.load(f)
+    config, source, problem = config_loader.load(args.config, args.config_url)
+    if problem:
+        log.warning("%s - using %s", problem, args.config)
+    log.info("detection config loaded from %s", source if source == "file" else args.config_url)
+    last_config_check = time.monotonic()
 
-    detector = StreamingDetector(config, args.history, args.grace, input_name=f"kafka:{args.in_topic}")
+    detector = StreamingDetector(config, args.history, args.grace,
+                                 input_name=f"kafka:{args.in_topic}", scope=args.scope)
     consumer = Consumer({
         "bootstrap.servers": args.bootstrap,
         "group.id": args.group,
@@ -44,9 +53,10 @@ def main():
         "enable.auto.commit": False,
     })
     producer = Producer({"bootstrap.servers": args.bootstrap, "enable.idempotence": True})
-    consumer.subscribe([args.in_topic])
-    log.info("consuming '%s' -> producing '%s' (group=%s, bootstrap=%s)",
-             args.in_topic, args.out_topic, args.group, args.bootstrap)
+    consumer.subscribe([args.in_topic],
+                       on_assign=lambda c, ps: detector.set_partitions([p.partition for p in ps]))
+    log.info("consuming '%s' -> producing '%s' (group=%s, scope=%s, bootstrap=%s)",
+             args.in_topic, args.out_topic, args.group, args.scope, args.bootstrap)
 
     running = True
 
@@ -82,18 +92,28 @@ def main():
                 if flow is None:
                     rejected += 1
                     continue
-                detector.add(flow)
+                detector.add(flow, msg.partition())
                 pending += 1
                 dirty = True
                 last_msg = time.monotonic()
 
             now = time.monotonic()
-            idle = dirty and now - last_msg >= args.idle_flush
-            if not (pending and now - last_run >= args.interval) and not idle:
+            if args.config_url and now - last_config_check >= args.config_refresh:
+                last_config_check = now
+                new_config, source, problem = config_loader.load(args.config, args.config_url, timeout=1.0)
+                if problem:
+                    log.warning("%s - keeping the current config", problem)
+                elif new_config != detector.config:
+                    detector.set_config(new_config)
+                    log.info("detection config updated from %s", args.config_url)
+
+            idle_for = now - last_msg
+            idle = dirty and idle_for >= args.idle_flush
+            if not ((pending or dirty) and now - last_run >= args.interval) and not idle:
                 continue
 
             started = time.monotonic()
-            records = detector.run(final=idle)
+            records = detector.run(final=idle, idle_us=int(idle_for * 1_000_000))
             for record in records:
                 value = json.dumps(record)
                 producer.produce(args.out_topic, key=record["sourceIp"], value=value)
@@ -111,8 +131,8 @@ def main():
                 except KafkaException as e:
                     if e.args[0].code() != KafkaError._NO_OFFSET:
                         raise
-            log.info("run: %d new flows, %d buffered, %d rejected, %d detections, %.0f ms%s",
-                     pending, len(detector.flows), rejected, len(records),
+            log.info("run: %d new flows, %d windows buffered, %d rejected, %d too late, %d detections, %.0f ms%s",
+                     pending, detector.buffered, rejected, detector.too_late, len(records),
                      (time.monotonic() - started) * 1000, " (idle flush)" if idle else "")
             pending = 0
             last_run = now
