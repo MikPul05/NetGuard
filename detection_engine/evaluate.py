@@ -1,6 +1,9 @@
 import argparse
 import csv
 import ipaddress
+import json
+import os
+from datetime import datetime, timedelta, timezone
 
 import tomllib
 
@@ -87,11 +90,41 @@ def metrics(units, labels, detections, window_seconds):
     }
 
 
+def save_runs(db_url, results):
+    """Store one evaluation_runs row per method (dashboard quality panel / history)."""
+    import psycopg2  # only needed with --save
+
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn, conn.cursor() as cur:
+            # rule, statistical, combined; combined gets the newest timestamp, so the
+            # dashboard (latest run) shows the combined result
+            for i, (name, m) in enumerate(results.items()):
+                cur.execute(
+                    """INSERT INTO evaluation_runs
+                           (run_id, timestamp, tp, fp, fn, tn, precision, recall, f1, fpr, fnr,
+                            detected_attacks)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (run_id) DO NOTHING""",
+                    (f"eval-{stamp}-{name}"[:50], now + timedelta(milliseconds=i),
+                     m["TP"], m["FP"], m["FN"], m["TN"],
+                     m["precision"], m["recall"], m["F1"], m["FPR"], m["FNR"],
+                     json.dumps(sorted(m["detected_attacks"]))))
+    finally:
+        conn.close()
+    return stamp
+
+
 def main():
     parser = argparse.ArgumentParser(description="NetGuard - detection quality evaluation")
     parser.add_argument("flows", help="flows JSONL file produced by the Flow Extractor")
     parser.add_argument("labels", help="ground truth labels CSV file")
     parser.add_argument("--config", default="config.toml", help="configuration file with thresholds")
+    parser.add_argument("--save", action="store_true",
+                        help="store the results in the evaluation_runs table (needs DATABASE_URL)")
+    parser.add_argument("--db-url", default=os.environ.get("DATABASE_URL"), help="PostgreSQL URL for --save")
     args = parser.parse_args()
 
     with open(args.config, "rb") as f:
@@ -107,17 +140,26 @@ def main():
     print(f"Labelled attacks: {', '.join(l['attack_type'] for l in labels)}\n")
     print(f"{'Method':14s} {'TP':>4s} {'FP':>4s} {'FN':>4s} {'TN':>5s} "
           f"{'Precision':>10s} {'Recall':>7s} {'F1':>6s} {'FPR':>6s} {'FNR':>6s}")
-    for name in ["rule", "statistical", "combined"]:
-        m = metrics(units, labels, result[name], w)
+    results = {name: metrics(units, labels, result[name], w) for name in ["rule", "statistical", "combined"]}
+    for name, m in results.items():
         print(f"{name:14s} {m['TP']:4d} {m['FP']:4d} {m['FN']:4d} {m['TN']:5d} "
               f"{m['precision']:10.3f} {m['recall']:7.3f} {m['F1']:6.3f} {m['FPR']:6.3f} {m['FNR']:6.3f}")
 
     print("\nAttacks detected by each method:")
     all_types = [l["attack_type"] for l in labels]
-    for name in ["rule", "statistical", "combined"]:
-        found = metrics(units, labels, result[name], w)["detected_attacks"]
-        marks = "  ".join(f"{t}:{'YES' if t in found else 'no'}" for t in all_types)
+    for name, m in results.items():
+        marks = "  ".join(f"{t}:{'YES' if t in m['detected_attacks'] else 'no'}" for t in all_types)
         print(f"  {name:12s} {marks}")
+
+    if args.save:
+        if not args.db_url:
+            print("\n--save: no database URL (set DATABASE_URL or pass --db-url), results not stored")
+            return
+        try:
+            stamp = save_runs(args.db_url, results)
+            print(f"\nSaved to evaluation_runs: eval-{stamp}-rule / -statistical / -combined")
+        except Exception as e:  # reporting must not fail because of the database
+            print(f"\n--save failed: {e}")
 
 
 if __name__ == "__main__":
