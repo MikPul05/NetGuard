@@ -4,6 +4,8 @@ import tomli_w
 import tomllib
 import os
 
+from blueprints.auth import current_user, require_admin
+
 config_bp = Blueprint('config', __name__)
 DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
 CONFIG_PATH = os.getenv("CONFIG_PATH", "/app/config.toml")
@@ -26,6 +28,7 @@ DEFAULT_CONFIG = {
 }
 
 @config_bp.route('/config/detection', methods=['GET'])
+@require_admin
 def get_detection_config():
     if os.path.exists(CONFIG_PATH):
         try:
@@ -36,10 +39,10 @@ def get_detection_config():
     return jsonify(DEFAULT_CONFIG)
 
 @config_bp.route('/config/detection', methods=['PUT'])
+@require_admin
 def update_detection_config():
     new_cfg = request.get_json() or {}
-    auth_header = request.headers.get("Authorization", "")
-    username = "admin" if "admin" in auth_header else "system"
+    username = current_user()   # checked by @require_admin
 
     # Write config to disk
     try:
@@ -65,6 +68,7 @@ def update_detection_config():
     return jsonify({"status": "success", "config": new_cfg})
 
 @config_bp.route('/sources/', methods=['GET'])
+@require_admin
 def get_sources():
     # Return available PCAP/flow data sources from the data volume or DB
     data_dir = "/data"

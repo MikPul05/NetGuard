@@ -166,7 +166,9 @@ jobs:
       - name: Prepare .env
         run: |
           rm -rf tests/reports
-          sed "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-$(openssl rand -hex 12)/" .env.example > .env
+          sed -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-$(openssl rand -hex 12)/" \
+              -e "s/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=ci-$(openssl rand -hex 12)/" \
+              -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" .env.example > .env
           echo "UID=$(id -u)" >> .env
           echo "GID=$(id -g)" >> .env
 

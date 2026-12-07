@@ -182,3 +182,9 @@ code {
                     padding: 12px 0; background: var(--bg); border-top: 1px solid #e3e5e8; }
   .ok { color: #15803d; }
   @media (max-width: 600px) { .config-field { grid-template-columns: 1fr; gap: 4px; } }
+  .login-form { max-width: 360px; display: flex; flex-direction: column; gap: 10px; }
+  .login-form h3 { margin: 0; }
+  .login-form label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+  .login-form input { padding: 6px; }
+  .login-form button { align-self: flex-start; }
+  .admin-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }

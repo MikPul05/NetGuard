@@ -150,6 +150,8 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_HOST: kafka
       KAFKA_PORT: "9092"
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD missing - copy .env.example to .env}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY missing - copy .env.example to .env}
     ports:
       - "5000:5000"
     depends_on:

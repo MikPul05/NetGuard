@@ -128,7 +128,7 @@ docker compose down -v     # stop and delete Kafka data
 How the detector works: flows are kept in a sliding event-time buffer (180 s by default) and re-evaluated by the batch engine every 2 s. A detection is published only once its time window has closed (5 s grace period for late flows); when no new flows arrive for 5 s, remaining open windows are flushed. Detection IDs are deterministic UUIDs, so the same detection always gets the same ID.
 
 Current limitations:
-- Flows are keyed by source IP, so source-based rules (port scan, brute force, connection pattern, statistical) scale across instances of one consumer group, while the destination-based DoS rule needs all flows. Compose therefore runs `detector` (scope `source`, `DETECTOR_REPLICAS` instances sharing the partitions) and `detector-dst` (scope `destination`, own consumer group). Up to 3 source instances are useful (3 partitions).
+- Run a single `detector` instance for now. Flows are keyed by source IP, so with several instances each one would only see part of the traffic per destination (DoS rule).
 - Offsets are committed after each run; after a restart the history buffer starts empty, so windows in progress at the time of the restart may be missed.
 - The importer still writes JSONL first and `publish` sends it to Kafka; a native Kafka producer in C++ (librdkafka) can replace that step later.
 
@@ -137,7 +137,7 @@ Current limitations:
 Requirements: Docker with Compose v2 (Docker Desktop on Windows/macOS, WSL integration enabled on WSL), Python 3.10+ on the host for the test scripts.
 
 ```bash
-cp .env.example .env          # set POSTGRES_PASSWORD; .env is never committed
+cp .env.example .env          # set POSTGRES_PASSWORD, ADMIN_PASSWORD and SECRET_KEY; .env is never committed
 docker compose up -d --build --wait
 ```
 
@@ -148,8 +148,7 @@ docker compose up -d --build --wait
 | `kafka-ui` | broker UI: http://localhost:8080 |
 | `db` | PostgreSQL 15, `localhost:5432`, schema from `backend/init.sql` |
 | `consumer` | persists `flows` and `detections` into PostgreSQL; `CONSUMER_REPLICAS` instances (default 2) in one consumer group |
-| `detector` | streaming detection, source-based rules + statistical method; `DETECTOR_REPLICAS` instances (default 2) in consumer group `netguard-detector` |
-| `detector-dst` | streaming detection, destination-based DoS rule; consumer group `netguard-detector-dst` |
+| `detector` | streaming detection engine (single instance, see limitations above) |
 
 Stop: `docker compose down` (data kept) or `docker compose down -v` (database and Kafka data deleted).
 
@@ -157,9 +156,21 @@ Stop: `docker compose down` (data kept) or `docker compose down -v` (database an
 
 | Where | What |
 |---|---|
-| `.env` | database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), `CONSUMER_REPLICAS`, `DETECTOR_REPLICAS` |
+| `.env` | database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), `CONSUMER_REPLICAS`, admin login (`ADMIN_PASSWORD`, `SECRET_KEY` - see below) |
 | `detection_engine/config.toml` | detection rules, time windows, statistical method thresholds |
 | `docker-compose.yml` | ports, service dependencies, restart policies, log rotation (10 MB x 3 files per container) |
+
+### Admin login
+
+The Configuration page (detection settings and data sources) requires the single administrator account;
+all monitoring pages stay open.
+
+- Username: `admin`, password: `ADMIN_PASSWORD` from `.env`.
+- `SECRET_KEY` in `.env` signs the login tokens - use a long random string,
+  e.g. `python -c "import secrets; print(secrets.token_hex(32))"`. Changing it logs everyone out.
+- A login is valid for 8 hours (until the browser tab is closed); **Log out** on the page ends it in the browser.
+- API: `POST /auth/login` `{username, password}` returns `{token}`; send it as `Authorization: Bearer <token>`.
+  `GET`/`PUT /config/detection` and `GET /sources/` answer `401` without a valid token.
 
 ## Demo
 
@@ -180,13 +191,8 @@ test case / conditions / expected result / actual result / PASS-FAIL / comments.
 | Command | Covers | Notes |
 |---|---|---|
 | `python3 tests/e2e.py` | system test: PCAP -> broker -> detection -> database -> API -> dashboard, F01-F15 checks, detection quality metrics | **wipes local data** (`down -v`); use `--no-reset` to keep it |
-| `python3 tests/resilience.py` | NFR03/NFR04: killed consumer instance, killed detector instance, detection down/restart, Kafka restart, DB restart, duplicate and delayed messages | stack must be startable; adds test rows to the database |
+| `python3 tests/resilience.py` | NFR03/NFR04: killed consumer instance, detector down/restart, Kafka restart, DB restart, duplicate and delayed messages | stack must be startable; adds test rows to the database |
 | `python3 tests/perf.py` | NFR01/NFR02: 5000 flows/s for 300 s, detector throughput, p95 latency, CPU and memory per container | `--rate`, `--duration`, `--drain`, `--mem-abort-mb`; raw samples saved as CSV |
-| `python3 tests/security.py` | NFR06 / sec. 12: authentication, operator vs admin authorization, input validation, SQL injection, rate limiting, login brute force, CORS, secrets in the repo, pip-audit and npm audit | demo credentials overridable with `NETGUARD_ADMIN_USER/PASSWORD`, `NETGUARD_OPERATOR_USER/PASSWORD`; `--skip-audit` offline; restores `backend/config.toml` |
-| `cd detection_engine && pytest` | NFR07: unit tests of windows, rules, statistical method, combiner, config loader | needs `pip install pytest`; also run in CI |
-| `cd frontend && npm test` | NFR07: dashboard unit and component tests (vitest) | also run in CI |
-| `docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --no-git --source /repo --config /repo/.gitleaks.toml` | TC-31: secret scan (default gitleaks rules + PostgreSQL URLs with inline passwords) | also run in CI on files and git history |
-
-CI (`.github/workflows/ci.yml`) runs on every push and pull request: frontend lint, tests with coverage and build; detection unit tests with coverage per core module (Test Plan target 75 %); secret scan; system, resilience and security tests on the full Compose stack. The performance test runs on demand (Actions -> CI -> Run workflow -> `perf`). Every test report records the hardware and Docker resources it ran on.
+| `python3 tests/security.py` | NFR06 / sec. 12: admin authentication and authorization, input validation, SQL injection, rate limiting, login brute force, CORS, secrets in the repo, pip-audit and npm audit | admin password read from `.env` (override with `NETGUARD_ADMIN_USER/PASSWORD`); `--skip-audit` offline; restores `backend/config.toml` |
 | `python3 tests/trace.py [detection_id]` | NFR08/F15: follows one detection from input through detector and consumer logs to the stored alert | defaults to the latest detection |
 | `python3 backend/tests/smoke_test.py` | quick check that every API endpoint answers | |

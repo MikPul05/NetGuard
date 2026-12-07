@@ -9,9 +9,19 @@ from concurrent.futures import ThreadPoolExecutor
 from common import API, ROOT, Report, compose, http, log, psql, stack_up
 
 CONFIG_FILE = ROOT / "backend" / "config.toml"
-PROTECTED_GET = ["/alerts", "/alerts/latest", "/flows", "/traffic/current", "/stats/summary",
-                 "/detections/d-00001", "/config/detection", "/sources/", "/runs"]
+# Only the Configuration page needs the admin login; the monitoring endpoints are public by design.
+PROTECTED_GET = ["/config/detection", "/sources/"]
 LEAK_MARKERS = ["Traceback", "psycopg2", "File \"/app", "SELECT ", "Werkzeug Debugger"]
+
+
+def read_env(key):
+    """Value of KEY from the .env file in the repository root, or None."""
+    env = ROOT / ".env"
+    if env.exists():
+        for line in env.read_text().splitlines():
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip()
+    return None
 
 
 def bearer(token):
@@ -35,8 +45,8 @@ def test_authentication(report, creds):
         status, _, _ = http("GET", API + path)
         if status not in (401, 403):
             no_auth.append(f"{path}={status}")
-    report.add("SEC-01", "Endpoints require authentication (NFR06)", "GET without Authorization header",
-               "401 on every non-public endpoint",
+    report.add("SEC-01", "Admin endpoints require authentication (NFR06)", "GET without Authorization header",
+               "401 on every admin endpoint",
                "all rejected" if not no_auth else f"{len(no_auth)}/{len(PROTECTED_GET)} open: {', '.join(no_auth)}",
                not no_auth)
 
@@ -53,18 +63,17 @@ def test_authentication(report, creds):
     report.add("SEC-03", "Login with wrong password", "POST /auth/login", "401, no token",
                f"{status}, token={'yes' if token else 'no'}", status == 401 and not token)
 
-    status, token = login(creds["operator_user"], creds["operator_password"])
-    report.add("SEC-04", "Login with valid credentials", "POST /auth/login (operator)", "200 + token",
+    status, token = login(creds["admin_user"], creds["admin_password"])
+    report.add("SEC-04", "Login with valid credentials", "POST /auth/login (admin)", "200 + token",
                f"{status}, token={'yes' if token else 'no'}", status == 200 and bool(token))
 
     status, me, _ = http("GET", API + "/auth/me")
-    anon_role = me.get("role") if isinstance(me, dict) else None
+    anon_user = me.get("username") if isinstance(me, dict) else None
     report.add("SEC-05", "Identity requires a token", "GET /auth/me without token", "401",
-               f"{status}" + (f", returned role '{anon_role}'" if anon_role else ""), status == 401)
+               f"{status}" + (f", returned user '{anon_user}'" if anon_user else ""), status == 401)
 
 
 def test_authorization(report, creds):
-    _, op_token = login(creds["operator_user"], creds["operator_password"])
     _, admin_token = login(creds["admin_user"], creds["admin_password"])
     backup = CONFIG_FILE.with_suffix(".toml.sectest-backup")
     had_file = CONFIG_FILE.exists()
@@ -78,9 +87,10 @@ def test_authorization(report, creds):
         report.add("SEC-06", "Admin operation without login (NFR06, sec. 12)",
                    "PUT /config/detection without token", "401", status, status in (401, 403))
 
-        status, _, _ = http("PUT", API + "/config/detection", payload, headers=bearer(op_token))
-        report.add("SEC-07", "Admin operation as operator (NFR06, sec. 12)",
-                   "PUT /config/detection with operator token", "403", status, status == 403)
+        status, _, _ = http("PUT", API + "/config/detection", payload, headers=bearer("forged-token-123"))
+        report.add("SEC-07", "Admin operation with a forged token (NFR06, sec. 12)",
+                   "PUT /config/detection with Authorization: Bearer forged-token-123", "401",
+                   status, status in (401, 403))
 
         before = int(psql("SELECT COUNT(*) FROM audit_logs")[0][0])
         status, _, _ = http("PUT", API + "/config/detection", payload, headers=bearer(admin_token))
@@ -160,10 +170,8 @@ def test_input_validation(report, token):
 
 
 def test_abuse(report, creds, burst):
-    _, token = login(creds["operator_user"], creds["operator_password"])
-
     def hit(_):
-        status, _, _ = http("GET", API + "/alerts", headers=bearer(token), timeout=30)
+        status, _, _ = http("GET", API + "/alerts", timeout=30)   # public endpoint
         return status
 
     t0 = time.monotonic()
@@ -202,21 +210,17 @@ def test_secrets(report):
                ".env ignored and not tracked", f"ignored={ignored_env}, tracked={env_tracked}",
                ignored_env and not env_tracked)
 
-    password = None
-    env = ROOT / ".env"
-    if env.exists():
-        for line in env.read_text().splitlines():
-            if line.startswith("POSTGRES_PASSWORD="):
-                password = line.split("=", 1)[1].strip()
     hits = []
-    if password and password != "change-me":
-        res = subprocess.run(["git", "grep", "-l", "-F", password],
-                             cwd=ROOT, capture_output=True, text=True)
-        hits = res.stdout.split()
-    report.add("SEC-19", "Database password not in tracked files (sec. 12)",
-               "git grep for the POSTGRES_PASSWORD value from .env", "not found",
-               "not found" if not hits else f"found in {', '.join(hits)}", not hits,
-               "" if not hits else "rotate the password or remove the hard-coded defaults")
+    for key in ("POSTGRES_PASSWORD", "ADMIN_PASSWORD", "SECRET_KEY"):
+        value = read_env(key)
+        if value and not value.startswith("change-me"):
+            res = subprocess.run(["git", "grep", "-l", "-F", value],
+                                 cwd=ROOT, capture_output=True, text=True)
+            hits += [f"{key} in {f}" for f in res.stdout.split()]
+    report.add("SEC-19", "Secrets not in tracked files (sec. 12)",
+               "git grep for the POSTGRES_PASSWORD, ADMIN_PASSWORD and SECRET_KEY values from .env", "not found",
+               "not found" if not hits else f"found: {', '.join(hits)}", not hits,
+               "" if not hits else "rotate the secret or remove the hard-coded defaults")
 
 
 def test_dependencies(report):
@@ -245,9 +249,7 @@ def main():
     args = parser.parse_args()
     creds = {
         "admin_user": os.environ.get("NETGUARD_ADMIN_USER", "admin"),
-        "admin_password": os.environ.get("NETGUARD_ADMIN_PASSWORD", "admin"),
-        "operator_user": os.environ.get("NETGUARD_OPERATOR_USER", "operator"),
-        "operator_password": os.environ.get("NETGUARD_OPERATOR_PASSWORD", "operator"),
+        "admin_password": os.environ.get("NETGUARD_ADMIN_PASSWORD") or read_env("ADMIN_PASSWORD") or "",
     }
 
     report = Report("security", "NetGuard - Security tests")
@@ -255,7 +257,7 @@ def main():
     steps = [
         ("authentication", lambda: test_authentication(report, creds)),
         ("authorization", lambda: test_authorization(report, creds)),
-        ("input validation", lambda: test_input_validation(report, login(creds["operator_user"], creds["operator_password"])[1])),
+        ("input validation", lambda: test_input_validation(report, login(creds["admin_user"], creds["admin_password"])[1])),
         ("abuse", lambda: test_abuse(report, creds, args.burst)),
         ("secrets", lambda: test_secrets(report)),
     ]
@@ -266,8 +268,8 @@ def main():
             step()
         except Exception as e:
             report.add("SEC-ERR", name, "-", "completes", f"aborted: {e}", False)
-    report.note("Credentials come from NETGUARD_ADMIN_USER/PASSWORD and NETGUARD_OPERATOR_USER/PASSWORD "
-                "(defaults: the demo accounts in backend/blueprints/auth.py).")
+    report.note("Single admin account (Configuration page only). Credentials: NETGUARD_ADMIN_USER/PASSWORD, "
+                "defaults: user 'admin' and ADMIN_PASSWORD from .env.")
     report.note("The authorization test restores backend/config.toml after it runs.")
     ok = report.write()
     sys.exit(0 if ok else 1)
