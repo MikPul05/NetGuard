@@ -17,7 +17,9 @@ CREATE TABLE flows (
     packet_count INTEGER NOT NULL,
     byte_count BIGINT NOT NULL,
     tcp_flags JSONB,
-    input_file VARCHAR(255)
+    input_file VARCHAR(255),
+    vlan_ids JSONB DEFAULT '[]'::jsonb,
+    icmpv6 JSONB DEFAULT NULL
 );
 
 CREATE INDEX idx_flows_time ON flows (start_time_unix_us);
