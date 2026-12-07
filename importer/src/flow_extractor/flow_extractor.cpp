@@ -1,7 +1,5 @@
 #include "../../include/flow_extractor/flow_extractor.h"
 
-#include <iostream>
-
 #include "../../include/flow_extractor/packet_decoder.h"
 #include "../../include/flow_extractor/decoded_packet.h"
 
@@ -9,7 +7,7 @@ void update_tcp_flag_counts(Flow& flow, const DecodedPacket& packet)
 {
     if (packet.protocol != 6)
     {
-        return; // UDP nie ma flag TCP
+        return; // Only TCP packets have TCP flags.
     }
 
     if ((packet.tcp_flags & 0x02) != 0) ++flow.tcp_syn_count;
@@ -18,13 +16,29 @@ void update_tcp_flag_counts(Flow& flow, const DecodedPacket& packet)
     if ((packet.tcp_flags & 0x04) != 0) ++flow.tcp_rst_count;
 }
 
-bool FlowExtractor::process_packet(const Packet& packet)
+bool FlowExtractor::process_packet(const Packet& packet, std::string* error_message)
 {
-    std::string error_message;
-    DecodedPacket decoded_packet{};
-    if (!decode_packet(packet, decoded_packet, error_message))
+    std::string local_error_message;
+    std::string& reason = error_message == nullptr ? local_error_message : *error_message;
+
+    std::uint16_t ethernet_type;
+    std::uint16_t ip_offset;
+    std::vector<std::uint16_t> vlan_ids;
+    if (!extract_ethernet_type(packet, ethernet_type, ip_offset, vlan_ids, reason))
     {
-        std::cerr << "Skipping packet: " << error_message << '\n';
+        return false;
+    }
+
+    return process_packet(packet, ethernet_type, ip_offset, vlan_ids, error_message);
+}
+
+bool FlowExtractor::process_packet(const Packet& packet, std::uint16_t ethernet_type, std::uint16_t ip_offset, const std::vector<std::uint16_t>& vlan_ids, std::string* error_message)
+{
+    std::string local_error_message;
+    std::string& reason = error_message == nullptr ? local_error_message : *error_message;
+    DecodedPacket decoded_packet{};
+    if (!decode_packet(packet, decoded_packet, reason, ethernet_type, ip_offset, vlan_ids))
+    {
         return false;
     }
 

@@ -39,7 +39,6 @@ bool extract_ethernet_type(const Packet& packet, std::uint16_t& ethernet_type, s
         return false;
     }
     //Ethernet Type is located in the 13th and 14th byte of the ethernet header
-    ethernet_type = (packet.data[12] <<8 ) | packet.data[13];
     ip_offset = 14;
     std::size_t type_offset = 12;
     ethernet_type = (static_cast<std::uint16_t>(packet.data[type_offset]) << 8) | packet.data[type_offset + 1];
@@ -70,6 +69,19 @@ bool extract_ethernet_type(const Packet& packet, std::uint16_t& ethernet_type, s
 
 bool decode_packet(const Packet& packet, DecodedPacket& decoded_packet, std::string& error_message)
 {
+    std::uint16_t ethernet_type;
+    std::uint16_t ip_offset;
+    std::vector<std::uint16_t> vlan_ids;
+    if (!extract_ethernet_type(packet, ethernet_type, ip_offset, vlan_ids, error_message))
+    {
+        return false;
+    }
+
+    return decode_packet(packet, decoded_packet, error_message, ethernet_type, ip_offset, vlan_ids);
+}
+
+bool decode_packet(const Packet& packet, DecodedPacket& decoded_packet, std::string& error_message, std::uint16_t ethernet_type, std::uint16_t ip_offset, const std::vector<std::uint16_t>& vlan_ids)
+{
     error_message.clear();
     //Ethernet header has 14 bytes
     //if < 14 bytes, then we can not read the EtherType field
@@ -79,13 +91,11 @@ bool decode_packet(const Packet& packet, DecodedPacket& decoded_packet, std::str
         return false;
     }
 
-    std::uint16_t ethernet_type;
-    std::uint16_t ip_offset;
     unsigned char ip_version;
     std::size_t transport_offset;
     std::size_t ip_payload_length;
     std::size_t ip_total_length;
-    if (!extract_ethernet_type(packet, ethernet_type, ip_offset, decoded_packet.vlan_ids, error_message)) return false;
+    decoded_packet.vlan_ids = vlan_ids;
 
     //0x0800 is IPv4
     //0x86DD is IPv6

@@ -2,6 +2,8 @@
 #include <string>
 #include <pcap/pcap.h>
 #include <fstream>
+#include <chrono>
+#include <map>
 
 #include "../include/flow_extractor/flow_extractor.h"
 #include "../include/pcap_importer/input_file.h"
@@ -10,12 +12,18 @@
 #include "../include/flow_extractor/packet_decoder.h"
 #include "../include/flow_extractor/flow_serializer.h"
 
-int main()
+int main(int argc, char* argv[])
 {
-    std::string path;
-    std::cout << "Enter the path for the PCAP/PCAPNG file: ";
-    std::getline(std::cin, path);
+    if (argc != 3)
+    {
+        std::cerr << "Usage: netguard-importer <input.pcap|pcapng> <output.jsonl>\n";
+        return 2;
+    }
+
+    std::string path = argv[1];
+    std::string output_path = argv[2];
     std::string error_message;
+
     pcap_t* capture = open_capture_file(path, error_message);
 
     if (capture == nullptr)
@@ -39,13 +47,14 @@ int main()
     std::size_t other_packet_count = 0;
     std::size_t skipped_ipv4_packet_count = 0;
     std::size_t skipped_ipv6_packet_count = 0;
+    std::map<std::string, std::size_t> skipped_reasons;
     std::uint16_t ethernet_type = 0;
     std::uint16_t ip_offset = 0;
     FlowExtractor flow_extractor;
     std::vector<std::uint16_t> vlan_ids;
-    std::chrono::microseconds packet_time = std::chrono::microseconds::zero();
     bool loop = true;
-    bool said = false;
+    const auto import_start = std::chrono::steady_clock::now();
+
     while (loop)
     {
         PacketReadStatus status = read_next_packet(capture, packet, error_message);
@@ -54,40 +63,34 @@ int main()
             case PacketReadStatus::PacketRead:
                 {
                     packet_count++;
-                    const auto current_packet_time = std::chrono::seconds(packet.header.ts.tv_sec) + std::chrono::microseconds(packet.header.ts.tv_usec);
-
-                    if (current_packet_time < packet_time && said == false)
-                    {
-                        std::cerr<<"Data in file is not chronological"<<'\n';
-                        said = true;
-                    }
-                    packet_time = current_packet_time;
-
                     if (!extract_ethernet_type(packet, ethernet_type, ip_offset, vlan_ids, error_message))
                     {
                         malformed_packet_count++;
-                        std::cerr<<"Skipping malformed packet: "<<packet_count<<":"<<error_message<<"\n";
+                        skipped_reasons[error_message]++;
                         break;
                     }
                     if (ethernet_type == 0x0800) //IPv4
                     {
                         ipv4_packet_count++;
-                        if (!flow_extractor.process_packet(packet))
+                        if (!flow_extractor.process_packet(packet, ethernet_type, ip_offset, vlan_ids, &error_message))
                         {
                             skipped_ipv4_packet_count++;
+                            skipped_reasons[error_message]++;
                         }
                     }
                     else if (ethernet_type == 0x86DD) //IPv6
                     {
                         ipv6_packet_count++;
-                        if (!flow_extractor.process_packet(packet))
+                        if (!flow_extractor.process_packet(packet, ethernet_type, ip_offset, vlan_ids, &error_message))
                         {
                             skipped_ipv6_packet_count++;
+                            skipped_reasons[error_message]++;
                         }
                     }
                     else
                     {
                         other_packet_count++;
+                        skipped_reasons["Unsupported Ethernet type"]++;
                     }
                     break;
                 }
@@ -112,26 +115,34 @@ int main()
 
     std::vector<Flow> flows = flow_extractor.finish();
 
-    std::string output_path;
-    std::ofstream json_file(output_path);
-    while (!json_file.is_open())
+    const auto import_end = std::chrono::steady_clock::now();
+    const double elapsed_seconds = std::chrono::duration<double>(import_end - import_start).count();
+
+    std::size_t skipped_packet_count = 0;
+    for (const auto& reason : skipped_reasons)
     {
-        std::cout << "Enter the path for the JSONL output file: ";
+        skipped_packet_count += reason.second;
+    }
 
-        if (!std::getline(std::cin, output_path))
-        {
-            std::cerr << "No output path provided\n";
-            pcap_close(capture);
-            return 1;
-        }
+    std::cout << "Packets skipped: " << skipped_packet_count << '\n';
+    for (const auto& reason : skipped_reasons)
+    {
+        std::cout << reason.first << ": " << reason.second << '\n';
+    }
 
-        json_file.clear();
-        json_file.open(output_path);
 
-        if (!json_file.is_open())
-        {
-            std::cerr << "Could not open that path. Try again.\n";
-        }
+    if (output_path == path)
+    {
+        std::cerr << "Output path must be different from the input path\n";
+        pcap_close(capture);
+        return 1;
+    }
+    std::ofstream json_file(output_path);
+    if (!json_file.is_open())
+    {
+        std::cerr << "Could not open output file: " << output_path << '\n';
+        pcap_close(capture);
+        return 1;
     }
 
     for (const Flow& flow : flows)
@@ -145,6 +156,11 @@ int main()
         std::cerr << "Error while writing the JSONL file\n";
         pcap_close(capture);
         return 1;
+    }
+
+    if (elapsed_seconds > 0.0)
+    {
+        std::cout << "Importer processing time: "<< elapsed_seconds << " s\n"<< "Packets read per second: "<< static_cast<double>(packet_count) / elapsed_seconds << '\n';
     }
 
     std::cout<<"Packets read: "<<packet_count<<'\n';
