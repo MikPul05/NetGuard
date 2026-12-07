@@ -3,7 +3,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
 
 def seed():
     conn = psycopg2.connect(DB_URL)

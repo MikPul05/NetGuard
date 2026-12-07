@@ -1,13 +1,43 @@
 from flask import Blueprint, request, jsonify
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from datetime import datetime
+import ipaddress
 import os
 
 alerts_bp = Blueprint('alerts', __name__, url_prefix='/alerts')
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
+
+ALLOWED_SEVERITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
 
 def get_db():
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
+
+def parse_positive_int(args, name, default, max_val=None):
+    raw = args.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(raw)
+    except (ValueError, TypeError):
+        raise ValueError(f"Parameter '{name}' must be a valid integer.")
+    if val < 1:
+        raise ValueError(f"Parameter '{name}' must be >= 1.")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"Parameter '{name}' must be <= {max_val}.")
+    return val
+
+def validate_iso_timestamp(value, name):
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"Parameter '{name}' must be a valid ISO-8601 timestamp.")
+
+def validate_ip(value, name):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError(f"Parameter '{name}' must be a valid IPv4 or IPv6 address.")
 
 @alerts_bp.route('', methods=['GET'])
 def get_alerts():
@@ -17,9 +47,22 @@ def get_alerts():
     severity = request.args.get('severity')
     source_ip = request.args.get('sourceIp')
     dest_ip = request.args.get('destinationIp')
-    page = max(1, int(request.args.get('page', 1)))
-    size = max(1, min(100, int(request.args.get('size', 20))))
+    page = parse_positive_int(request.args, 'page', default=1)
+    size = parse_positive_int(request.args, 'size', default=20, max_val=100)
     sort = request.args.get('sort', '-timestamp')
+
+    if from_time:
+        validate_iso_timestamp(from_time, 'from')
+    if to_time:
+        validate_iso_timestamp(to_time, 'to')
+    if severity:
+        severity = severity.upper()
+        if severity not in ALLOWED_SEVERITIES:
+            raise ValueError(f"Parameter 'severity' must be one of {sorted(ALLOWED_SEVERITIES)}.")
+    if source_ip:
+        validate_ip(source_ip, 'sourceIp')
+    if dest_ip:
+        validate_ip(dest_ip, 'destinationIp')
 
     query = "SELECT id, timestamp, type, severity, source_ip, destination_ip FROM alerts WHERE 1=1"
     count_query = "SELECT COUNT(*) FROM alerts WHERE 1=1"
@@ -53,7 +96,9 @@ def get_alerts():
     order_direction = "DESC" if sort.startswith('-') else "ASC"
     sort_column = sort.lstrip('-')
     allowed_sorts = {"timestamp": "timestamp", "severity": "severity", "type": "type"}
-    order_by = allowed_sorts.get(sort_column, "timestamp")
+    if sort_column not in allowed_sorts:
+        raise ValueError(f"Parameter 'sort' must be one of {list(allowed_sorts.keys())} (optionally prefixed with '-').")
+    order_by = allowed_sorts[sort_column]
 
     query += f" ORDER BY {order_by} {order_direction} LIMIT %s OFFSET %s"
     offset = (page - 1) * size
@@ -85,6 +130,9 @@ def get_alerts():
 @alerts_bp.route('/latest', methods=['GET'])
 def get_latest_alerts():
     since = request.args.get('since')
+    if since:
+        validate_iso_timestamp(since, 'since')
+
     conn = get_db()
     cur = conn.cursor()
 

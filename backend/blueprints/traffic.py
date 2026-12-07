@@ -3,9 +3,16 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 import os
 import time
+from validators import parse_int_param, validate_port, validate_ip, validate_protocol
 
 traffic_bp = Blueprint('traffic', __name__)
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
+
+WINDOW_MAP = {
+    '1s': 1,
+    '10s': 10,
+    '60s': 60,
+}
 
 
 def get_db():
@@ -44,15 +51,16 @@ def get_current_traffic():
 
 @traffic_bp.route('/traffic/timeseries', methods=['GET'])
 def get_traffic_timeseries():
-    window = request.args.get('window', '10s')  # 1s, 10s, 60s
-    seconds = 60 if window == '60s' else (1 if window == '1s' else 10)
+    window = request.args.get('window', '10s')
+    if window not in WINDOW_MAP:
+        raise ValueError(f"Parameter 'window' must be one of {list(WINDOW_MAP.keys())}.")
+    seconds = WINDOW_MAP[window]
     window_us = seconds * 1_000_000
 
     conn = get_db()
     cur = conn.cursor()
-    # Group flows into temporal buckets
-    cur.execute(f"""
-        SELECT (start_time_unix_us / {window_us}) * {window_us} as bucket_us,
+    cur.execute("""
+        SELECT (start_time_unix_us / %s) * %s as bucket_us,
                COUNT(*) as flow_count,
                SUM(packet_count) as packet_count,
                SUM(byte_count) as byte_count
@@ -60,7 +68,7 @@ def get_traffic_timeseries():
         GROUP BY bucket_us
         ORDER BY bucket_us ASC
         LIMIT 100;
-    """)
+    """, (window_us, window_us))
     rows = cur.fetchall()
     cur.close()
     conn.close()
@@ -78,7 +86,7 @@ def get_traffic_timeseries():
 
 @traffic_bp.route('/traffic/top-talkers', methods=['GET'])
 def get_top_talkers():
-    limit = max(1, min(50, int(request.args.get('limit', 5))))
+    limit = parse_int_param(request.args, 'limit', default=5, min_val=1, max_val=50)
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
@@ -101,12 +109,21 @@ def get_top_talkers():
 
 @traffic_bp.route('/flows', methods=['GET'])
 def get_flows():
-    page = max(1, int(request.args.get('page', 1)))
-    size = max(1, min(100, int(request.args.get('size', 20))))
+    page = parse_int_param(request.args, 'page', default=1, min_val=1)
+    size = parse_int_param(request.args, 'size', default=20, min_val=1, max_val=100)
     src = request.args.get('src')
     dst = request.args.get('dst')
     protocol = request.args.get('protocol')
     port = request.args.get('port')
+
+    if src:
+        validate_ip(src, 'src')
+    if dst:
+        validate_ip(dst, 'dst')
+    if protocol:
+        protocol = validate_protocol(protocol)
+    if port is not None:
+        port = validate_port(port, 'port')
 
     query = "SELECT * FROM flows WHERE 1=1"
     count_query = "SELECT COUNT(*) FROM flows WHERE 1=1"
@@ -124,7 +141,7 @@ def get_flows():
         query += " AND protocol = %s"
         count_query += " AND protocol = %s"
         params.append(protocol)
-    if port:
+    if port is not None:
         query += " AND (source_port = %s OR destination_port = %s)"
         count_query += " AND (source_port = %s OR destination_port = %s)"
         params.extend([port, port])

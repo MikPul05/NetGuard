@@ -4,7 +4,7 @@ from psycopg2.extras import RealDictCursor
 import os
 
 stats_bp = Blueprint('stats', __name__, url_prefix='/stats')
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
 
 def get_db():
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)

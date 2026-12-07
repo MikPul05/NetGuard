@@ -7,7 +7,7 @@ import os
 from blueprints.auth import current_user, require_admin
 
 config_bp = Blueprint('config', __name__)
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
 CONFIG_PATH = os.getenv("CONFIG_PATH", "/app/config.toml")
 
 DEFAULT_CONFIG = {

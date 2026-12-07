@@ -9,12 +9,39 @@ from blueprints.traffic import traffic_bp
 from blueprints.auth import auth_bp
 from blueprints.stats import stats_bp
 from blueprints.config import config_bp
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from extensions import limiter
 
 app = Flask(__name__)
 CORS(app)
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
 KAFKA_HOST = os.getenv("KAFKA_HOST", "kafka")
 KAFKA_PORT = int(os.getenv("KAFKA_PORT", 9092))
+FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+CORS(app, origins=[FRONTEND_ORIGIN, "http://localhost:3000"])
+limiter.init_app(app)
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024  # 1 MB limit
+
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["120 per minute"],
+    storage_uri="memory://"
+)
+
+def parse_pagination(args, default_limit=50, max_limit=500):
+    try:
+        limit = int(args.get("limit", default_limit))
+        offset = int(args.get("offset", 0))
+    except (ValueError, TypeError):
+        raise ValueError("Parameters 'limit' and 'offset' must be valid integers.")
+
+    if limit < 1 or limit > max_limit:
+        raise ValueError(f"'limit' must be between 1 and {max_limit}.")
+    if offset < 0:
+        raise ValueError("'offset' must be >= 0.")
+    return limit, offset
 
 def check_kafka(host, port, timeout=2):
     try:
@@ -22,6 +49,10 @@ def check_kafka(host, port, timeout=2):
             return "healthy"
     except OSError:
         return "unhealthy"
+
+@app.errorhandler(ValueError)
+def handle_validation_error(err):
+    return {"error": str(err)}, 400
 
 @app.route("/health", methods=["GET"])
 def health():

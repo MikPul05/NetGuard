@@ -1,7 +1,7 @@
 import hmac
 import os
 from functools import wraps
-
+from extensions import limiter
 from flask import Blueprint, jsonify, request
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
@@ -43,6 +43,7 @@ def require_admin(view):
 
 
 @auth_bp.route('/login', methods=['POST'])
+@limiter.limit("5 per minute")
 def login():
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("username"), str) \

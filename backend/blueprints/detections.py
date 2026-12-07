@@ -2,15 +2,17 @@ from flask import Blueprint, jsonify
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import os
+from validators import validate_detection_id
 
 detections_bp = Blueprint('detections', __name__, url_prefix='/detections')
-DB_URL = os.getenv("DATABASE_URL", "postgresql://netguard_user:netguard_password@db:5432/netguard_db")
+DB_URL = os.environ["DATABASE_URL"]
 
 def get_db():
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
 
 @detections_bp.route('/<det_id>', methods=['GET'])
 def get_detection(det_id):
+    validate_detection_id(det_id)
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
@@ -36,6 +38,7 @@ def get_detection(det_id):
 
 @detections_bp.route('/<det_id>/evidence', methods=['GET'])
 def get_detection_evidence(det_id):
+    validate_detection_id(det_id)
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
@@ -57,6 +60,7 @@ def get_detection_evidence(det_id):
 
 @detections_bp.route('/<det_id>/trace', methods=['GET'])
 def get_detection_trace(det_id):
+    validate_detection_id(det_id)
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
