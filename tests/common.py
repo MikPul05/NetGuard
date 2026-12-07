@@ -188,7 +188,7 @@ def iso_now():
 def git_commit():
     res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
                          capture_output=True, text=True)
-    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
+    dirty = subprocess.run(["git", "status", "--porcelain", "--", ".", ":(exclude)tests/reports"], cwd=ROOT,
                            capture_output=True, text=True).stdout.strip()
     return res.stdout.strip() + (" (uncommitted changes)" if dirty else "")
 

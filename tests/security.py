@@ -223,16 +223,19 @@ def test_dependencies(report):
     res = compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "sh", "seed", "-c",
                   "pip install -q pip-audit >/dev/null 2>&1 && pip-audit -r requirements.txt 2>&1 | tail -n 15",
                   check=False, timeout=600)
-    out = (res.stdout + res.stderr).strip()
-    vulns = "No known vulnerabilities" not in out
+    out = res.stdout.strip()
+    clean = "No known vulnerabilities" in out
+    summary = next((l for l in reversed(out.splitlines()) if "vulnerabilit" in l.lower()),
+                   out.splitlines()[-1] if out else "no output")
     report.add("SEC-20", "Backend dependency vulnerabilities", "pip-audit -r backend/requirements.txt",
-               "no known vulnerabilities", out.splitlines()[-1] if out else "no output", not vulns and bool(out))
+               "no known vulnerabilities", summary, clean)
 
     res = compose("exec", "-T", "frontend", "npm", "audit", "--omit=dev", check=False, timeout=300)
-    out = (res.stdout + res.stderr).strip()
+    out = res.stdout.strip()
+    summary = next((l for l in reversed(out.splitlines()) if "vulnerabilit" in l.lower()),
+                   out.splitlines()[-1] if out else "no output")
     report.add("SEC-21", "Frontend dependency vulnerabilities", "npm audit --omit=dev",
-               "found 0 vulnerabilities", out.splitlines()[-1] if out else "no output",
-               "found 0 vulnerabilities" in out)
+               "found 0 vulnerabilities", summary, "found 0 vulnerabilities" in out)
 
 
 def main():
