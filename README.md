@@ -191,8 +191,11 @@ test case / conditions / expected result / actual result / PASS-FAIL / comments.
 | Command | Covers | Notes |
 |---|---|---|
 | `python3 tests/e2e.py` | system test: PCAP -> broker -> detection -> database -> API -> dashboard, F01-F15 checks, detection quality metrics | **wipes local data** (`down -v`); use `--no-reset` to keep it |
-| `python3 tests/resilience.py` | NFR03/NFR04: killed consumer instance, detector down/restart, Kafka restart, DB restart, duplicate and delayed messages | stack must be startable; adds test rows to the database |
-| `python3 tests/perf.py` | NFR01/NFR02: 5000 flows/s for 300 s, detector throughput, p95 latency, CPU and memory per container | `--rate`, `--duration`, `--drain`, `--mem-abort-mb`; raw samples saved as CSV |
+| `python3 tests/resilience.py` | NFR03/NFR04, TC-16, TC-26: killed consumer instance, killed detector instance, detection down/restart, Kafka restart, DB restart, duplicate and delayed messages, data and configuration after DB restart/re-creation and API restart | stack must be startable; adds test rows to the database |
+| `python3 tests/perf.py` | NFR01/NFR02 (TC-22, TC-23): 5000 flows/s for 300 s, detector throughput, p95 latency, CPU and memory per container | `--rate`, `--duration`, `--drain`, `--mem-abort-mb`; detectors are restarted first (`--keep-detector-state` to skip); raw samples saved as CSV |
+| `python3 tests/perf.py --duration 180 --kill-at 60 --restart-after 30` | TC-25: one detector instance killed under load: takeover, backlog recovery time, message loss, attacks detected after the kill, rejoin | report `failover-*.md` |
+| `python3 tests/scaling.py` | TC-24 / NFR03: same input with 1 and 2 detector instances, work distribution and identical detection IDs | restores the configured number of instances afterwards |
+| `python3 tests/input_validation.py` | TC-02: importer with empty/truncated/random/text/missing captures, malformed and invalid flow records, junk messages on both topics, components keep running | creates files in `data/badinput/` |
 | `python3 tests/security.py` | NFR06 / sec. 12: admin authentication and authorization, input validation, SQL injection, rate limiting, login brute force, CORS, secrets in the repo, pip-audit and npm audit | admin password read from `.env` (override with `NETGUARD_ADMIN_USER/PASSWORD`); `--skip-audit` offline; restores `backend/config.toml` |
 | `python3 tests/trace.py [detection_id]` | NFR08/F15: follows one detection from input through detector and consumer logs to the stored alert | defaults to the latest detection |
 | `python3 backend/tests/smoke_test.py` | quick check that every API endpoint answers | |
