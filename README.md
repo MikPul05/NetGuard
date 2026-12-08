@@ -146,17 +146,43 @@ docker compose up -d --build --wait
 | `frontend` | dashboard: http://localhost:5173 |
 | `api` | REST API: http://localhost:5000 (`/health`) |
 | `kafka-ui` | broker UI: http://localhost:8080 |
-| `db` | PostgreSQL 15, `localhost:5432`, schema from `backend/init.sql` |
+| `db` | PostgreSQL 15, `localhost:5432` |
+| `migrate` | applies database migrations from `backend/migrations/`, then exits; `api`, `consumer` and `seed` start after it |
 | `consumer` | persists `flows` and `detections` into PostgreSQL; `CONSUMER_REPLICAS` instances (default 2) in one consumer group |
 | `detector` | streaming detection engine (single instance, see limitations above) |
 
 Stop: `docker compose down` (data kept) or `docker compose down -v` (database and Kafka data deleted).
 
+## Database migrations
+
+The schema lives in `backend/migrations/` as numbered SQL files (`001_initial.sql`, `002_...`).
+On every `docker compose up` the `migrate` service applies the files that are not yet listed in the
+`schema_migrations` table, each in its own transaction; a failing file is rolled back and stops the
+start-up of `api` and `consumer`. Databases created before migrations existed are detected and marked
+as `001_initial` (baseline), so nobody has to delete their data volume after a schema change.
+
+To change the schema, add a new file with the next number (e.g. `004_add_alert_notes.sql`), use
+`IF NOT EXISTS` where possible, and never edit a file that has already been applied.
+
+## Logs and correlation IDs
+
+Every component logs `timestamp LEVEL component: message` (`docker compose logs <service>`).
+Each import (`extract`, `stream`, `publish`, `pipeline`) gets an ID such as `imp-20261208T094002-17b108`
+that is printed by the importer, sent as a Kafka header with every flow, logged by the detector with each
+detection, stored in `detections.input_source.importIds` and logged by the consumer. Import start, result
+and failure cause are also appended to `data/logs/imports.log`, because the one-off import container
+disappears after it finishes. Rejected messages are logged with topic, partition, offset, import ID and reason.
+
+```bash
+python3 tests/trace.py --import-id imp-20261208T094002-17b108   # whole import
+python3 tests/trace.py <detection-id>                          # one detection
+```
+
 ## Configuration
 
 | Where | What |
 |---|---|
-| `.env` | database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), `CONSUMER_REPLICAS`, admin login (`ADMIN_PASSWORD`, `SECRET_KEY` - see below) |
+| `.env` | database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), `CONSUMER_REPLICAS`, admin login (`ADMIN_PASSWORD`, `SECRET_KEY` - see below), `DETECTOR_API_TOKEN` (read-only token the detectors use to fetch the detection config from the API) |
 | `detection_engine/config.toml` | detection rules, time windows, statistical method thresholds |
 | `docker-compose.yml` | ports, service dependencies, restart policies, log rotation (10 MB x 3 files per container) |
 
@@ -197,5 +223,8 @@ test case / conditions / expected result / actual result / PASS-FAIL / comments.
 | `python3 tests/scaling.py` | TC-24 / NFR03: same input with 1 and 2 detector instances, work distribution and identical detection IDs | restores the configured number of instances afterwards |
 | `python3 tests/input_validation.py` | TC-02: importer with empty/truncated/random/text/missing captures, malformed and invalid flow records, junk messages on both topics, components keep running | creates files in `data/badinput/` |
 | `python3 tests/security.py` | NFR06 / sec. 12: admin authentication and authorization, input validation, SQL injection, rate limiting, login brute force, CORS, secrets in the repo, pip-audit and npm audit | admin password read from `.env` (override with `NETGUARD_ADMIN_USER/PASSWORD`); `--skip-audit` offline; restores `backend/config.toml` |
-| `python3 tests/trace.py [detection_id]` | NFR08/F15: follows one detection from input through detector and consumer logs to the stored alert | defaults to the latest detection |
+| `python3 tests/trace.py [detection_id]` / `--import-id ID` | NFR08/F15: follows one detection or one whole import through importer, detector and consumer logs to the stored alerts | defaults to the latest detection |
+| `python3 tests/functional.py` | Test Plan 8.2 use cases end to end: import, view live traffic, view alerts, view detection details, filter history, configure rules (a raised threshold stops the port-scan detection, restoring it brings it back) | restores `backend/config.toml` afterwards |
+| `python3 tests/observability.py` | TC-33 / NFR08: correlation ID from import to stored detection, failed import and instance failure diagnosable from logs, structured log lines | |
+| `python3 tests/migrations.py` | database migrations: empty database, upgrade of an old database without data loss, re-run, failing migration rolled back | uses temporary databases, dropped afterwards |
 | `python3 backend/tests/smoke_test.py` | quick check that every API endpoint answers | |

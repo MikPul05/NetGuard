@@ -77,7 +77,7 @@ jobs:
       - name: Install pytest
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q pytest pytest-cov
+          .venv/bin/pip install -q pytest pytest-cov -r backend/requirements.txt
           printf '[run]\nomit = tests/*\n' > coveragerc
       - name: Detection engine unit tests
         working-directory: detection_engine
@@ -86,16 +86,30 @@ jobs:
         run: >-
           ../.venv/bin/pytest -v -p no:cacheprovider --junitxml=../unit-results.xml
           --cov=. --cov-report=term --cov-report=json:../coverage-detection.json
+      - name: Backend API unit tests
+        if: always()
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://localhost:1/ci
+          SECRET_KEY: ci-unit-test-key
+          ADMIN_PASSWORD: ci-unit-test-password
+        run: >-
+          ../.venv/bin/python -m pytest -v -p no:cacheprovider tests/test_api_unit.py
+          --junitxml=../backend-results.xml
       - name: Test summary
         if: always()
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import json, os
           import xml.etree.ElementTree as ET
-          r = ET.parse("unit-results.xml").getroot()
-          s = r if r.tag == "testsuite" else r.find("testsuite")
-          print(f"## Unit tests: {s.get('tests')} run, {s.get('failures')} failed, "
-                f"{s.get('errors')} errors, {s.get('skipped')} skipped")
+          for title, path in (("Detection engine", "unit-results.xml"), ("Backend API", "backend-results.xml")):
+              if not os.path.exists(path):
+                  print(f"## {title} unit tests: no results")
+                  continue
+              r = ET.parse(path).getroot()
+              s = r if r.tag == "testsuite" else r.find("testsuite")
+              print(f"## {title} unit tests: {s.get('tests')} run, {s.get('failures')} failed, "
+                    f"{s.get('errors')} errors, {s.get('skipped')} skipped")
           if os.path.exists("coverage-detection.json"):
               cov = json.load(open("coverage-detection.json"))
               core = ["windows.py", "rules.py", "statistical.py", "combiner.py", "engine.py",
@@ -114,7 +128,44 @@ jobs:
           name: unit-results
           path: |
             unit-results.xml
+            backend-results.xml
             coverage-detection.json
+          if-no-files-found: ignore
+
+  importer:
+    name: Importer build + tests (C++)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential cmake libpcap-dev rapidjson-dev catch2
+      - name: Build importer and tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+          cmake --build build -j"$(nproc)"
+      - name: Importer component tests
+        working-directory: build
+        run: ctest --output-on-failure --output-junit ../importer-results.xml
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import xml.etree.ElementTree as ET
+          if os.path.exists("importer-results.xml"):
+              r = ET.parse("importer-results.xml").getroot()
+              print(f"## Importer tests: {r.get('tests')} run, {r.get('failures')} failed, "
+                    f"{r.get('skipped')} skipped")
+          else:
+              print("## Importer tests: no results (build failed?)")
+          EOF
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: importer-results
+          path: importer-results.xml
           if-no-files-found: ignore
 
   secrets:
@@ -168,7 +219,8 @@ jobs:
           rm -rf tests/reports
           sed -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-$(openssl rand -hex 12)/" \
               -e "s/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=ci-$(openssl rand -hex 12)/" \
-              -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" .env.example > .env
+              -e "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" \
+              -e "s/^DETECTOR_API_TOKEN=.*/DETECTOR_API_TOKEN=$(openssl rand -hex 32)/" .env.example > .env
           echo "UID=$(id -u)" >> .env
           echo "GID=$(id -g)" >> .env
 
@@ -177,6 +229,24 @@ jobs:
 
       - name: System test (end-to-end)
         run: python3 tests/e2e.py
+
+      - name: Database migration tests
+        run: python3 tests/migrations.py
+
+      - name: Functional tests (Test Plan 8.2 use cases)
+        run: python3 tests/functional.py
+
+      - name: Observability tests (TC-33)
+        continue-on-error: true
+        run: python3 tests/observability.py
+
+      - name: Input validation tests (TC-02)
+        continue-on-error: true
+        run: python3 tests/input_validation.py
+
+      - name: Scalability test (TC-24)
+        continue-on-error: true
+        run: python3 tests/scaling.py
 
       - name: Resilience tests
         continue-on-error: true

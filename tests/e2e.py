@@ -22,11 +22,11 @@ def check_services(report):
     states = {}
     for c in items:
         states.setdefault(c["Service"], []).append(c)
-    expected = ["kafka", "kafka-init", "kafka-ui", "db", "api", "consumer", "detector", "detector-dst", "frontend"]
+    expected = ["kafka", "kafka-init", "kafka-ui", "db", "api", "consumer", "detector", "detector-dst", "frontend", "migrate"]
     bad = []
     for svc in expected:
         cs = states.get(svc, [])
-        if svc == "kafka-init":
+        if svc in ("kafka-init", "migrate"):
             ok = bool(cs) and all(c["State"] == "exited" and c.get("ExitCode", 0) == 0 for c in cs)
         else:
             ok = bool(cs) and all(c["State"] == "running" and c.get("Health", "") in ("", "healthy") for c in cs)
@@ -35,7 +35,7 @@ def check_services(report):
     consumers = len(states.get("consumer", []))
     detectors = len(states.get("detector", []))
     report.add("E2E-01", "All services start", "docker compose up -d --wait",
-               "all services running/healthy, kafka-init exited 0",
+               "all services running/healthy, kafka-init and migrate exited 0",
                "OK" if not bad else f"problems: {', '.join(bad)}", not bad)
     report.add("E2E-02", "Consumer runs in multiple instances (NFR03)", "CONSUMER_REPLICAS from .env",
                ">= 2 consumer containers", f"{consumers} running", consumers >= 2)

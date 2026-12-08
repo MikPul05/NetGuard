@@ -6,6 +6,27 @@ set -eu
 ENGINE_DIR=/app/detection_engine
 STREAMING_DIR=/app/streaming
 DEFAULT_CONFIG="$ENGINE_DIR/config.toml"
+IMPORT_LOG="${NETGUARD_IMPORT_LOG:-/data/logs/imports.log}"
+
+new_import_id() {
+    printf 'imp-%s-%s' "$(date -u +%Y%m%dT%H%M%S)" "$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+}
+
+ilog() {
+    level="$1"; shift
+    line="$(date -u '+%Y-%m-%d %H:%M:%S,%3N') $level netguard.importer: import=${NETGUARD_IMPORT_ID:--} $*"
+    printf '%s\n' "$line" >&2
+    if mkdir -p "$(dirname "$IMPORT_LOG")" 2>/dev/null; then
+        printf '%s\n' "$line" >> "$IMPORT_LOG" 2>/dev/null || true
+    fi
+}
+
+start_import() {
+    if [ -z "${NETGUARD_IMPORT_ID:-}" ]; then
+        NETGUARD_IMPORT_ID="$(new_import_id)"
+    fi
+    export NETGUARD_IMPORT_ID
+}
 
 usage() {
     cat <<EOF
@@ -62,14 +83,39 @@ extract() {
         echo "extract: expected <input.pcap> <flows.jsonl>" >&2
         exit 2
     fi
+    ilog INFO "extract start input=$1 output=$2"
     if [ ! -f "$1" ]; then
         echo "extract: input file not found: $1 (is it inside the mounted /data volume?)" >&2
+        ilog ERROR "extract failed input=$1 cause=input file not found"
         exit 1
     fi
     mkdir -p "$(dirname "$2")"
-    # Input and output paths are passed to the importer as command-line arguments.
-    netguard-importer "$1" "$2"
-    echo
+    if importer_out="$(netguard-importer "$1" "$2" 2>&1)"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n\n' "$importer_out"
+    if [ "$rc" -ne 0 ]; then
+        cause="$(printf '%s\n' "$importer_out" | grep -i 'error' | tail -n 1 | sed 's/^.*: Error/Error/')"
+        ilog ERROR "extract failed input=$1 exit=$rc cause=${cause:-importer exited with code $rc}"
+        exit "$rc"
+    fi
+    flows=0
+    if [ -f "$2" ]; then
+        flows="$(wc -l < "$2" | tr -d ' ')"
+    fi
+    ilog INFO "extract ok input=$1 flows=$flows output=$2"
+}
+
+publish_flows() {
+    if python "$STREAMING_DIR/publish_flows.py" "$@"; then
+        ilog INFO "publish ok input=$1"
+    else
+        rc=$?
+        ilog ERROR "publish failed input=$1 exit=$rc"
+        exit "$rc"
+    fi
 }
 
 detect() {
@@ -97,7 +143,7 @@ cmd="${1:-help}"
 [ "$#" -gt 0 ] && shift
 
 case "$cmd" in
-    extract)  extract "$@" ;;
+    extract)  start_import; extract "$@" ;;
     detect)   detect "$@" ;;
     evaluate) evaluate "$@" ;;
     pipeline)
@@ -105,21 +151,23 @@ case "$cmd" in
             echo "pipeline: expected <input.pcap> [output_dir]" >&2
             exit 2
         fi
+        start_import
         out_dir="${2:-out}"
         extract "$1" "$out_dir/flows.jsonl"
         detect "$out_dir/flows.jsonl" --out "$out_dir/detections.jsonl"
         ;;
-    publish)  python "$STREAMING_DIR/publish_flows.py" "$@" ;;
+    publish)  start_import; publish_flows "$@" ;;
     stream)
         if [ "$#" -lt 1 ]; then
             echo "stream: expected <input.pcap> [--rate N]" >&2
             exit 2
         fi
         pcap="$1"; shift
+        start_import
         name="$(basename "$pcap")"
-        flows="stream/${name%.*}.flows.jsonl"
-        extract "$pcap" "$flows"
-        python "$STREAMING_DIR/publish_flows.py" "$flows" "$@"
+        flows_file="stream/${name%.*}.flows.jsonl"
+        extract "$pcap" "$flows_file"
+        publish_flows "$flows_file" "$@"
         ;;
     stream-detect) detect_stream "$@" ;;
     demo)

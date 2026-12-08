@@ -1,0 +1,116 @@
+=====================================================================
+NETGUARD FRONTEND - THE 20 AUTOMATED TESTS
+Location: NetGuard\frontend\src (files ending in .test.js / .test.jsx)
+Run: cd frontend  ->  npm test
+     (Docker: docker compose exec frontend npm test)
+Tools: Vitest + React Testing Library, simulated browser (jsdom).
+The backend is never called - every API function is replaced by a
+fake (mock) that returns prepared data, so tests run without Docker.
+17 component tests (render a page/component, click, check the screen)
+ 3 unit tests (plain functions, nothing rendered)
+=====================================================================
+
+---------------------------------------------------------------------
+pages/History.test.jsx  (5 component tests)
+---------------------------------------------------------------------
+ 1. Shows the alerts returned by the API
+    Fake API returns 2 alerts -> both rows appear, "2 alerts found"
+    is shown and the type is displayed as a readable label
+    ("Brute force", not BRUTE_FORCE).
+
+ 2. Sends the chosen filters only when Search is clicked
+    Picks severity HIGH and types a source IP -> no new request yet.
+    Clicks Search -> the API is called with severity, sourceIp and
+    page 1.
+
+ 3. Shows a message when nothing matches
+    Fake API returns 0 alerts -> "No alerts match these filters."
+
+ 4. Keeps the filters when moving to the next page
+    45 alerts with type=PORT_SCAN in the URL -> "Page 1 of 3".
+    Clicks Next -> API called with page 2 AND still type PORT_SCAN.
+
+ 5. Opens the alert details when a row is clicked
+    Clicks an alert row -> the app navigates to the Alert Details page.
+
+---------------------------------------------------------------------
+pages/AlertFeed.test.jsx  (3 component tests, fake clock)
+---------------------------------------------------------------------
+ The clock is simulated, so "wait 3 seconds" happens instantly.
+
+ 6. Refreshes and highlights only alerts that just arrived
+    First load: 1 alert. After one refresh period (3 s) the API
+    returns a new alert too -> only the new row gets the highlight
+    (class "new-row"), the old one does not.
+
+ 7. Keeps the last list and shows an error when a refresh fails
+    First load works, the next refresh fails -> error message
+    "Could not refresh alerts: ..." AND the old alerts stay visible
+    (the page does not go blank).
+
+ 8. Stops polling after leaving the page
+    The page is closed (unmounted), then 9 s pass -> the API was
+    called only once. Proves the 3 s timer is cleaned up and no
+    requests are sent from pages the user already left.
+
+---------------------------------------------------------------------
+components/HealthIndicator.test.jsx  (3 component tests)
+---------------------------------------------------------------------
+ The status dot in the navigation bar (GET /health).
+
+ 9. Database and Kafka up -> "All systems OK".
+
+10. Backend answers "degraded" (Kafka down) ->
+    "Degraded – DB OK, Kafka down" (says which part is broken).
+
+11. Backend cannot be reached at all -> "API offline".
+
+---------------------------------------------------------------------
+components/ConfigField.test.jsx  (3 component tests)
+---------------------------------------------------------------------
+ One input field of the Configuration page.
+
+12. Number field shows its label, current value and a validation
+    error ("Enter a whole number") in red (class "error").
+
+13. Time window dropdown offers 1 s, 10 s and 60 s (F05). If the
+    config file contains another value (30), it is added to the list
+    and stays selected instead of being silently changed.
+
+14. Ticking a feature checkbox ("Connection attempts") reports the
+    new list: the old feature + the newly ticked one.
+
+---------------------------------------------------------------------
+components/Pagination.test.jsx  (3 component tests)
+---------------------------------------------------------------------
+15. 45 results, 20 per page, on page 1 -> "Page 1 of 3" and the
+    Previous button is disabled.
+
+16. On page 2, clicking Next asks for page 3 and clicking Previous
+    asks for page 1.
+
+17. 20 results (fits on one page) -> nothing is shown at all.
+
+---------------------------------------------------------------------
+utils/configForm.test.js  (3 unit tests)
+---------------------------------------------------------------------
+ The functions that turn the config into form fields and back,
+ including the validation before saving.
+
+18. Default config -> form -> config again gives exactly the same
+    config and no errors (nothing is lost or changed by the form).
+
+19. Whole-number fields: "abc" -> "Enter a whole number",
+    0 where the minimum is 1 -> "Must be at least 1".
+
+20. Port list "22, 70000" -> "Ports must be whole numbers 1–65535".
+
+---------------------------------------------------------------------
+REQUIREMENTS COVERED
+---------------------------------------------------------------------
+ F12 dashboard ............ tests 1, 6-11
+ F13 filtering ............ tests 2, 4
+ F05 time windows (config)  test 13
+ NFR06 input validation ... tests 12, 18-20 (frontend side)
+ Error handling / resilience of the UI: tests 7, 8, 10, 11
+=====================================================================

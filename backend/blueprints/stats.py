@@ -3,6 +3,8 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 import os
 
+from validators import validate_iso_timestamp
+
 stats_bp = Blueprint('stats', __name__, url_prefix='/stats')
 DB_URL = os.environ["DATABASE_URL"]
 
@@ -16,6 +18,13 @@ def get_stats_summary():
 
     conn = get_db()
     cur = conn.cursor()
+
+    if from_time:
+        validate_iso_timestamp(from_time, "from")
+    if to_time:
+        validate_iso_timestamp(to_time, "to")
+    if bool(from_time) != bool(to_time):
+        raise ValueError("Parameters 'from' and 'to' must be given together.")
 
     query_filter = ""
     params = []
