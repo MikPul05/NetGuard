@@ -156,7 +156,7 @@ def topic_end_offsets(topic):
     return total
 
 
-def group_lag(group):
+def group_lag(group, topic=None):
     res = compose("exec", "-T", "kafka", f"{KAFKA_BIN}/kafka-consumer-groups.sh",
                   "--bootstrap-server", "localhost:9092", "--describe", "--group", group,
                   check=False, timeout=60)
@@ -164,7 +164,7 @@ def group_lag(group):
     found = False
     for line in res.stdout.splitlines():
         cols = line.split()
-        if len(cols) >= 6 and cols[0] == group:
+        if len(cols) >= 6 and cols[0] == group and (topic is None or cols[1] == topic):
             found = True
             if cols[5].isdigit():
                 lag += int(cols[5])
@@ -181,6 +181,22 @@ def group_assignment(group, topic="flows"):
         if len(cols) >= 7 and cols[0] == group and cols[1] == topic and cols[6] != "-":
             members[cols[6]] = members.get(cols[6], 0) + 1
     return members
+
+
+def skip_persist_backlog(group="netguard-persistence-group", threshold=10000):
+    lag = group_lag(group, "flows")
+    if lag is None or lag < threshold:
+        return 0
+    log(f"Skipping {lag} unpersisted flows left by an earlier test (offsets -> latest)")
+    compose("stop", "consumer", timeout=120)
+    wait_until(lambda: "Empty" in compose(
+        "exec", "-T", "kafka", f"{KAFKA_BIN}/kafka-consumer-groups.sh", "--bootstrap-server",
+        "localhost:9092", "--describe", "--group", group, "--state", check=False).stdout, 90, 3)
+    compose("exec", "-T", "kafka", f"{KAFKA_BIN}/kafka-consumer-groups.sh", "--bootstrap-server",
+            "localhost:9092", "--group", group, "--reset-offsets", "--to-latest", "--topic", "flows",
+            "--execute", check=False)
+    compose("up", "-d", "--wait", "consumer", timeout=300)
+    return lag
 
 
 def service_containers(service):
