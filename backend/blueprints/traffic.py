@@ -172,6 +172,8 @@ def get_flows():
             "destinationPort": r["destination_port"],
             "protocol": r["protocol"],
             "packetCount": r["packet_count"],
-            "byteCount": r["byte_count"]
+            "byteCount": r["byte_count"],
+            "vlanIds": r.get("vlan_ids") or [],
+            "icmpv6": r.get("icmpv6")
         } for r in rows]
     })

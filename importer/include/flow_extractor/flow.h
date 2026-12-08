@@ -56,9 +56,7 @@ struct FlowKey
     }
 };
 
-//I lowkey found this on stack overflow
-//This is necessary because unordered map does NOT know how to hash custom structs
-//I have no idea what it does. The output is between God and the compiler :pray:
+// Combines field hashes so FlowKey can be used in an unordered_map.
 template <class T>
 inline void hash_combine(std::size_t & s, const T & v)
 {

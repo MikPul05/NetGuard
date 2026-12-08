@@ -62,3 +62,30 @@ def test_only_increases_are_anomalies(config):
 def test_disabled(config):
     config["statistical"]["enabled"] = False
     assert run_statistical(normal_traffic(60), config) == []
+
+
+def busy_network(start_s, seconds, hosts=60, per_window=5, offset=0):
+    flows = []
+    for w in range(seconds // 10):
+        for h in range(hosts):
+            for k in range(per_window):
+                flows.append(make_flow(src=f"10.1.{h // 200}.{h % 200}", dst=f"10.2.0.{(k + offset) % 250}",
+                                       dport=443, t=start_s + w * 10 + h * 0.01 + k * 0.1, size=200))
+    return flows
+
+
+def test_baseline_follows_the_traffic_after_a_gap(config):
+    flows = busy_network(0, 60, per_window=3) + busy_network(1000, 90, per_window=9)
+    assert run_statistical(flows, config) == []
+
+
+def test_network_wide_level_shift_is_not_reported_per_host(config):
+    flows = busy_network(0, 60, per_window=3) + busy_network(60, 60, per_window=9)
+    assert run_statistical(flows, config) == []
+
+
+def test_single_host_spike_still_detected_with_sliding_baseline(config):
+    flows = busy_network(0, 90)
+    flows += [make_flow(src="10.1.0.7", dst=f"10.3.0.{i}", dport=443, t=72 + i * 0.1) for i in range(60)]
+    dets = run_statistical(flows, config)
+    assert {(d["source_ip"], d["type"]) for d in dets} == {("10.1.0.7", "SUSPICIOUS_CONNECTION_PATTERN")}

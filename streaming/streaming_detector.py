@@ -18,7 +18,7 @@ sys.path.insert(0, str(ENGINE_DIR))
 from combiner import build_output, combine, same_activity  # noqa: E402
 from flow_reader import SUPPORTED_SCHEMA_VERSION, is_connection_attempt  # noqa: E402
 from rules import DESTINATION_RULES, SOURCE_RULES, apply_rules, enabled_rules  # noqa: E402
-from statistical import build_baseline, score_window, training_cutoff  # noqa: E402
+from statistical import RollingBaseline, score_windows  # noqa: E402
 from windows import (add_to_destination, add_to_source, finalize_destination,  # noqa: E402
                      finalize_source, new_destination_acc, new_source_acc, window_start)
 
@@ -66,9 +66,7 @@ class StreamingDetector:
         self.config = None
         self.stat_cfg = None
         self._stat_key = None
-        self.baseline = None
-        self.baseline_pool = {}
-        self.first_stat_start = None
+        self.rolling = None
         self.set_config(config)
 
     def set_config(self, config):
@@ -95,9 +93,9 @@ class StreamingDetector:
                         tuple(stat["features"]), stat["min_std"])
         if stat_key != self._stat_key:
             self._stat_key = stat_key
-            self.baseline = None
-            self.baseline_pool = {}
-            self.first_stat_start = None
+            self.rolling = RollingBaseline(self.stat_cfg) if self.stat_cfg else None
+        elif self.rolling:
+            self.rolling.cfg = self.stat_cfg
 
     @property
     def buffered(self):
@@ -151,9 +149,6 @@ class StreamingDetector:
                 acc = self.src[key] = new_source_acc()
             add_to_source(acc, flow)
             self.dirty_src.add(key)
-            if (self.stat_cfg and self.baseline is None and size == self.stat_cfg["window_seconds"]
-                    and (self.first_stat_start is None or ws < self.first_stat_start)):
-                self.first_stat_start = ws
 
         dst_ip = flow["destination_ip"]
         for size in self.dst_sizes:
@@ -205,29 +200,9 @@ class StreamingDetector:
         return records
 
     def _score(self, windows, final):
-        cfg = self.stat_cfg
-        if not cfg or (not windows and self.baseline is not None):
+        if not self.rolling or not windows:
             return []
-        if self.baseline is None:
-            for w in windows:
-                self.baseline_pool[(w["source_ip"], w["window_start_unix_us"])] = w
-            ready = final or (
-                self.first_stat_start is not None
-                and self.cutoff_us >= self.first_stat_start
-                + (cfg["baseline_seconds"] + cfg["window_seconds"]) * US)
-            if not ready or not self.baseline_pool:
-                return []
-            pool = list(self.baseline_pool.values())
-            self.baseline = build_baseline(pool, cfg)
-            self.baseline_pool = {}
-            cutoff = training_cutoff(pool, cfg)
-            windows = [w for w in pool if w["window_start_unix_us"] >= cutoff] or pool
-        dets = []
-        for w in sorted(windows, key=lambda w: (w["window_start_unix_us"], w["source_ip"])):
-            d = score_window(w, self.baseline, cfg)
-            if d:
-                dets.append(d)
-        return dets
+        return score_windows(windows, self.rolling)
 
     def _rule_pending(self, stat_det):
         rules_cfg = self.config.get("rules", {})
@@ -273,6 +248,8 @@ class StreamingDetector:
             for k in old:
                 del store[k]
                 dirty.discard(k)
+        if self.rolling:
+            self.rolling.prune(keep_from)
         self.emitted = {k: end for k, end in self.emitted.items() if end >= keep_from}
         self.emitted_rules = [d for d in self.emitted_rules
                               if d["window_start_unix_us"] + d["window_seconds"] * US >= keep_from]

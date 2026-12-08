@@ -73,21 +73,100 @@ def score_window(w, baseline, cfg):
     )
 
 
+class RollingBaseline:
+    LEVEL_SHIFT_MIN_GROUP = 10
+    LEVEL_SHIFT_MIN_HOSTS = 50
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.buckets = {}
+        self.contrib = {}
+        self.epoch = None
+
+    def _span(self):
+        return self.cfg["baseline_seconds"] * 1_000_000
+
+    def baseline_for(self, start):
+        lo = start - self._span()
+        feats = self.cfg["features"]
+        n, s, q = 0, [0.0] * len(feats), [0.0] * len(feats)
+        for b_start, b in self.buckets.items():
+            if lo <= b_start < start:
+                n += b["n"]
+                for i in range(len(feats)):
+                    s[i] += b["s"][i]
+                    q[i] += b["q"][i]
+        if n < 2:
+            return None
+        baseline = {}
+        for i, f in enumerate(feats):
+            mean = s[i] / n
+            var = max(q[i] / n - mean * mean, 0.0)
+            baseline[f] = {"mean": mean, "std": max(var ** 0.5, self.cfg["min_std"])}
+        return baseline
+
+    def _add(self, w):
+        key = (w["source_ip"], w["window_start_unix_us"])
+        old = self.contrib.pop(key, None)
+        b = self.buckets.setdefault(w["window_start_unix_us"],
+                                    {"n": 0, "s": [0.0] * len(self.cfg["features"]),
+                                     "q": [0.0] * len(self.cfg["features"])})
+        if old is not None:
+            b["n"] -= 1
+            for i, v in enumerate(old):
+                b["s"][i] -= v
+                b["q"][i] -= v * v
+        vals = tuple(w[f] for f in self.cfg["features"])
+        b["n"] += 1
+        for i, v in enumerate(vals):
+            b["s"][i] += v
+            b["q"][i] += v * v
+        self.contrib[key] = vals
+
+    def score_group(self, windows):
+        start = windows[0]["window_start_unix_us"]
+        lo = start - self._span()
+        if self.epoch is None or not any(lo <= b < start for b in self.buckets):
+            self.epoch = start
+        dets, flagged = [], set()
+        baseline = self.baseline_for(start) if start >= self.epoch + self._span() else None
+        if baseline:
+            for w in windows:
+                d = score_window(w, baseline, self.cfg)
+                if d:
+                    dets.append(d)
+                    flagged.add(w["source_ip"])
+        if len(flagged) * 4 > len(windows) and len(windows) >= self.LEVEL_SHIFT_MIN_GROUP:
+            self.prune(start)
+            learn = windows
+            if len(windows) >= self.LEVEL_SHIFT_MIN_HOSTS:
+                dets = []
+        else:
+            learn = [w for w in windows if w["source_ip"] not in flagged]
+        for w in learn:
+            self._add(w)
+        return dets
+
+    def prune(self, before_us):
+        for b_start in [b for b in self.buckets if b < before_us]:
+            del self.buckets[b_start]
+        for key in [k for k in self.contrib if k[1] < before_us]:
+            del self.contrib[key]
+
+
+def score_windows(windows, rolling):
+    groups = {}
+    for w in windows:
+        groups.setdefault(w["window_start_unix_us"], []).append(w)
+    dets = []
+    for start in sorted(groups):
+        dets.extend(rolling.score_group(sorted(groups[start], key=lambda w: w["source_ip"])))
+    return dets
+
+
 def run_statistical(flows, config):
     cfg = config["statistical"]
     if not cfg["enabled"]:
         return []
-
     windows = build_source_windows(flows, cfg["window_seconds"])
-    if not windows:
-        return []
-    baseline = build_baseline(windows, cfg)
-    
-    cutoff = training_cutoff(windows, cfg)
-    scored = [w for w in windows if w["window_start_unix_us"] >= cutoff] or windows
-    detections = []
-    for w in scored:
-        d = score_window(w, baseline, cfg)
-        if d:
-            detections.append(d)
-    return detections
+    return score_windows(windows, RollingBaseline(cfg))

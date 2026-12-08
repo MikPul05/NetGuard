@@ -17,7 +17,7 @@ WORKDIR /src
 COPY CMakeLists.txt ./
 COPY importer ./importer
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
     && cmake --build build -j"$(nproc)" \
     && cmake --install build --prefix /opt/netguard
 

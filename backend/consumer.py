@@ -1,9 +1,8 @@
 import os
 import json
 import time
-from datetime import datetime, timezone
 import psycopg2
-from psycopg2.extras import execute_values
+from psycopg2.extras import execute_values, Json
 from kafka import KafkaConsumer
 from kafka.errors import NoBrokersAvailable
 
@@ -83,12 +82,13 @@ def persist_detection(data, cur):
     if not det_id:
         return
 
-    # 1. Check if this detection ID already exists to avoid duplicate alerts
     cur.execute("SELECT alert_id FROM detections WHERE id = %s;", (det_id,))
     existing = cur.fetchone()
 
-    severity = calculate_severity(data)
-    confidence = calculate_confidence(data)
+    score = float(data.get("score", 0.0))
+    methods = data.get("detectionMethods", ["rule"])
+    severity = calculate_severity(score, methods)
+    confidence = calculate_confidence(score, methods)
     explanation = generate_explanation(data)
     ts = data.get("timestamp")
     attack_type = data.get("type", "UNKNOWN")
@@ -110,7 +110,6 @@ def persist_detection(data, cur):
         """, (ts, attack_type, severity, src_ip, dst_ip))
         alert_id = cur.fetchone()[0]
 
-    # 2. Upsert the detection record linked to that single alert_id
     cur.execute("""
         INSERT INTO detections (
             id, alert_id, timestamp, type, severity, confidence, score,
@@ -125,10 +124,10 @@ def persist_detection(data, cur):
             evidence = EXCLUDED.evidence;
     """, (
         det_id, alert_id, ts, attack_type, severity, confidence,
-        float(data.get("score", 0.0)),
+        score,
         int(data.get("windowStartUnixUs", 0)),
         int(data.get("windowSeconds", 10)),
-        json.dumps(data.get("detectionMethods", [])),
+        json.dumps(methods),
         explanation,
         json.dumps(data.get("evidence", {})),
         json.dumps(data.get("thresholds", {})),
@@ -137,18 +136,20 @@ def persist_detection(data, cur):
     ))
 
 
-def persist_flow(data, cur):
-    # Unwrap nested "flow" payload if present, otherwise fall back to root dict
+def parse_flow_tuple(data):
     flow = data["flow"] if isinstance(data.get("flow"), dict) else data
     input_meta = data.get("input") if isinstance(data.get("input"), dict) else {}
 
-    cur.execute("""
-        INSERT INTO flows (
-            start_time_unix_us, duration_us, source_ip, destination_ip,
-            source_port, destination_port, protocol, packet_count, byte_count,
-            tcp_flags, input_file
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-    """, (
+    tcp_flags = (
+        flow.get("tcp_flag_counts")
+        or flow.get("tcpFlags")
+        or flow.get("tcp_flags")
+        or {}
+    )
+    vlan_ids = flow.get("vlan_ids") or flow.get("vlanIds") or []
+    icmpv6 = flow.get("icmpv6") if flow.get("icmpv6") is not None else flow.get("icmpV6")
+
+    return (
         int(flow.get("startTimeUnixUs", flow.get("start_time_unix_us", 0))),
         int(flow.get("durationUs", flow.get("duration_us", 0))),
         flow.get("sourceIp", flow.get("source_ip", "0.0.0.0")),
@@ -158,40 +159,26 @@ def persist_flow(data, cur):
         int(flow.get("protocol", 6)),
         int(flow.get("packetCount", flow.get("packet_count", 1))),
         int(flow.get("byteCount", flow.get("byte_count", 64))),
-        json.dumps(flow.get("tcpFlags", flow.get("tcp_flags", {}))),
+        Json(tcp_flags),
+        Json(vlan_ids),
+        Json(icmpv6) if icmpv6 is not None else None,
         flow.get("inputFile", flow.get("input_file", input_meta.get("file", "stream")))
-    ))
+    )
 
-    def parse_flow_tuple(data):
-        flow = data["flow"] if isinstance(data.get("flow"), dict) else data
-        input_meta = data.get("input") if isinstance(data.get("input"), dict) else {}
-        return (
-            int(flow.get("startTimeUnixUs", flow.get("start_time_unix_us", 0))),
-            int(flow.get("durationUs", flow.get("duration_us", 0))),
-            flow.get("sourceIp", flow.get("source_ip", "0.0.0.0")),
-            flow.get("destinationIp", flow.get("destination_ip", "0.0.0.0")),
-            flow.get("sourcePort", flow.get("source_port")),
-            flow.get("destinationPort", flow.get("destination_port")),
-            int(flow.get("protocol", 6)),
-            int(flow.get("packetCount", flow.get("packet_count", 1))),
-            int(flow.get("byteCount", flow.get("byte_count", 64))),
-            json.dumps(flow.get("tcpFlags", flow.get("tcp_flags", {}))),
-            flow.get("inputFile", flow.get("input_file", input_meta.get("file", "stream")))
-        )
 
-    def flush_flows(flow_batch, db_conn):
-        if not flow_batch:
-            return
-        with db_conn.cursor() as cur:
-            execute_values(cur, """
-                INSERT INTO flows (
-                    start_time_unix_us, duration_us, source_ip, destination_ip,
-                    source_port, destination_port, protocol, packet_count, byte_count,
-                    tcp_flags, input_file
-                ) VALUES %s;
-            """, flow_batch, page_size=BATCH_SIZE)
-        db_conn.commit()
-        flow_batch.clear()
+def flush_flows(flow_batch, db_conn):
+    if not flow_batch:
+        return
+    with db_conn.cursor() as cur:
+        execute_values(cur, """
+            INSERT INTO flows (
+                start_time_unix_us, duration_us, source_ip, destination_ip,
+                source_port, destination_port, protocol, packet_count, byte_count,
+                tcp_flags, vlan_ids, icmpv6, input_file
+            ) VALUES %s;
+        """, flow_batch, page_size=BATCH_SIZE)
+    db_conn.commit()
+    flow_batch.clear()
 
 
 def main():
@@ -201,28 +188,41 @@ def main():
     flow_batch = []
     last_flush = time.monotonic()
 
-    while True:
-        records = consumer.poll(timeout_ms=200, max_records=BATCH_SIZE)
-        for _, messages in records.items():
-            for message in messages:
-                try:
-                    data = json.loads(message.value.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    continue
+    try:
+        while True:
+            records = consumer.poll(timeout_ms=200, max_records=BATCH_SIZE)
+            for _, messages in records.items():
+                for message in messages:
+                    try:
+                        data = json.loads(message.value.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
 
-                if message.topic == FLOWS_TOPIC:
-                    flow_batch.append(parse_flow_tuple(data))
-                elif message.topic == DETECTIONS_TOPIC:
-                    # Flush pending flows first so /trace sees them immediately
-                    flush_flows(flow_batch, db_conn)
-                    with db_conn.cursor() as cur:
-                        persist_detection(data, cur)
-                    db_conn.commit()
-                    last_flush = time.monotonic()
+                    if message.topic == FLOWS_TOPIC:
+                        flow_batch.append(parse_flow_tuple(data))
+                        if len(flow_batch) >= BATCH_SIZE:
+                            flush_flows(flow_batch, db_conn)
+                            last_flush = time.monotonic()
 
-        if len(flow_batch) >= BATCH_SIZE or (flow_batch and time.monotonic() - last_flush >= FLUSH_INTERVAL_SEC):
+                    elif message.topic == DETECTIONS_TOPIC:
+                        flush_flows(flow_batch, db_conn)
+                        last_flush = time.monotonic()
+                        with db_conn.cursor() as cur:
+                            persist_detection(data, cur)
+                        db_conn.commit()
+
+            # Flush remaining flows if the flush interval has elapsed
+            if flow_batch and (time.monotonic() - last_flush) >= FLUSH_INTERVAL_SEC:
+                flush_flows(flow_batch, db_conn)
+                last_flush = time.monotonic()
+
+    except KeyboardInterrupt:
+        print("[Worker] Shutting down consumer...")
+    finally:
+        if flow_batch:
             flush_flows(flow_batch, db_conn)
-            last_flush = time.monotonic()
+        consumer.close()
+        db_conn.close()
 
 
 if __name__ == "__main__":

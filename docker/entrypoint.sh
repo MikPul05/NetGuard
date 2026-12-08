@@ -67,8 +67,8 @@ extract() {
         exit 1
     fi
     mkdir -p "$(dirname "$2")"
-    # The importer reads both paths interactively from stdin.
-    printf '%s\n%s\n' "$1" "$2" | netguard-importer
+    # Input and output paths are passed to the importer as command-line arguments.
+    netguard-importer "$1" "$2"
     echo
 }
 
