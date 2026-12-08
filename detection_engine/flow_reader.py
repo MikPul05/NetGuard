@@ -34,7 +34,7 @@ def read_flows(path):
 
 def is_connection_attempt(flow):
     if flow["protocol"] == UDP:
-        return True
+        return not (flow["source_port"] < 1024 <= flow["destination_port"])
     if flow["protocol"] == ICMPV6:
         icmp = flow.get("icmpv6") or {}
         return icmp.get("type") == ICMPV6_ECHO_REQUEST
