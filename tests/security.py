@@ -104,6 +104,16 @@ def test_authorization(report, creds):
                    f"{after - before} new row(s), username={user}",
                    after > before and user == creds["admin_user"])
 
+        service = read_env("DETECTOR_API_TOKEN")
+        get_status, _, _ = http("GET", API + "/config/detection", headers=bearer(service))
+        put_status, _, _ = http("PUT", API + "/config/detection", payload, headers=bearer(service))
+        src_status, _, _ = http("GET", API + "/sources/", headers=bearer(service))
+        report.add("SEC-22", "Detector service token is read-only (NFR06, sec. 12)",
+                   "DETECTOR_API_TOKEN from .env on GET/PUT /config/detection and GET /sources/",
+                   "GET config 200, PUT 401, other admin endpoints 401",
+                   f"GET {get_status}, PUT {put_status}, /sources/ {src_status}",
+                   bool(service) and get_status == 200 and put_status in (401, 403) and src_status in (401, 403))
+
         bad_cfgs = {
             "not an object": b'"hello"',
             "negative window": None,
@@ -191,9 +201,10 @@ def test_abuse(report, creds, burst):
                blocked > 0)
 
     big = {"padding": "x" * (5 * 1024 * 1024)}
-    status, _, _ = http("POST", API + "/auth/login", big, timeout=30)
-    report.add("SEC-16", "Oversized request body", "5 MB JSON to /auth/login", "413 or 400",
-               status, status in (400, 413))
+    status, _, _ = http("PUT", API + "/config/detection", big, headers=bearer(creds.get("token")), timeout=30)
+    report.add("SEC-16", "Oversized request body", "5 MB JSON to PUT /config/detection (admin token)",
+               "413", status, status == 413,
+               "" if creds.get("token") else "no admin token - login unavailable")
 
     status, _, headers = http("GET", API + "/health", headers={"Origin": "http://evil.example"})
     allow = headers.get("Access-Control-Allow-Origin")
@@ -263,6 +274,7 @@ def main():
     ]
     if not args.skip_audit:
         steps.append(("dependencies", lambda: test_dependencies(report)))
+    creds["token"] = login(creds["admin_user"], creds["admin_password"])[1]
     for name, step in steps:
         try:
             step()

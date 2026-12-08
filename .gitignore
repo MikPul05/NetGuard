@@ -1088,3 +1088,6 @@ coverage-detection.json
 .coverage
 coveragerc
 gitleaks-*.json
+importer-results.xml
+backend-results.xml
+build/

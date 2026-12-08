@@ -89,6 +89,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       NETGUARD_DETECTOR_SCOPE: source
+      NETGUARD_CONFIG_TOKEN: ${DETECTOR_API_TOKEN:?DETECTOR_API_TOKEN missing - copy .env.example to .env}
       NETGUARD_CONSUMER_GROUP: netguard-detector
     deploy:
       replicas: ${DETECTOR_REPLICAS:-2}
@@ -103,6 +104,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       NETGUARD_DETECTOR_SCOPE: destination
+      NETGUARD_CONFIG_TOKEN: ${DETECTOR_API_TOKEN:?DETECTOR_API_TOKEN missing - copy .env.example to .env}
       NETGUARD_CONSUMER_GROUP: netguard-detector-dst
     depends_on:
       kafka-init:
@@ -127,13 +129,29 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 5
     restart: unless-stopped
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: netguard-backend:latest
+    logging: *logging
+    command: ["python", "-u", "/migrate/migrate.py", "/migrations"]
+    volumes:
+      - ./docker/migrate.py:/migrate/migrate.py:ro
+      - ./backend/migrations:/migrations:ro
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
 
   api:
     build:
@@ -152,11 +170,12 @@ services:
       KAFKA_PORT: "9092"
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD missing - copy .env.example to .env}
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY missing - copy .env.example to .env}
+      DETECTOR_API_TOKEN: ${DETECTOR_API_TOKEN:?DETECTOR_API_TOKEN missing - copy .env.example to .env}
     ports:
       - "5000:5000"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       kafka:
         condition: service_healthy
     healthcheck:
@@ -184,8 +203,8 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       DETECTIONS_TOPIC: detections
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       kafka-init:
         condition: service_completed_successfully
     restart: unless-stopped
@@ -202,8 +221,8 @@ services:
     environment:
       DATABASE_URL: *database-url
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     profiles: ["seed"]
     restart: "no"
 

@@ -3,6 +3,7 @@
 This module has no Kafka dependency so it can be unit-tested on its own.
 """
 
+import ipaddress
 import os
 import sys
 import time
@@ -38,6 +39,56 @@ def parse_flow_event(raw):
     if not isinstance(flow, dict) or "start_time_unix_us" not in flow:
         return None
     return flow
+
+
+IMPORT_HEADER = "netguard-import-id"
+
+
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def flow_value_problem(flow):
+    for key in ("source_ip", "destination_ip"):
+        try:
+            ipaddress.ip_address(flow.get(key))
+        except (TypeError, ValueError):
+            return f"{key} {flow.get(key)!r} is not a valid IP address"
+    for key in ("source_port", "destination_port"):
+        v = flow.get(key)
+        if v is not None and not (_int(v) and 0 <= v <= 65535):
+            return f"{key} {v!r} is not a port number 0-65535"
+    if not (_int(flow.get("protocol")) and 0 <= flow["protocol"] <= 255):
+        return f"protocol {flow.get('protocol')!r} is not an IP protocol number 0-255"
+    if not (_int(flow.get("start_time_unix_us")) and flow["start_time_unix_us"] > 0):
+        return f"start_time_unix_us {flow.get('start_time_unix_us')!r} is not a positive integer"
+    if "duration_us" in flow and not (_int(flow["duration_us"]) and flow["duration_us"] >= 0):
+        return f"duration_us {flow['duration_us']!r} is negative or not an integer"
+    if not (_int(flow.get("packet_count")) and flow["packet_count"] >= 1):
+        return f"packet_count {flow.get('packet_count')!r} must be an integer >= 1"
+    if not (_int(flow.get("byte_count")) and flow["byte_count"] >= 0):
+        return f"byte_count {flow.get('byte_count')!r} must be an integer >= 0"
+    return None
+
+
+def reject_reason(raw):
+    if not isinstance(raw, dict):
+        return f"event is {type(raw).__name__}, expected a JSON object"
+    if raw.get("schema_version") != SUPPORTED_SCHEMA_VERSION:
+        return f"unsupported schema_version {raw.get('schema_version')!r}"
+    flow = raw.get("flow")
+    if not isinstance(flow, dict):
+        return "missing 'flow' object"
+    if "start_time_unix_us" not in flow:
+        return "flow without start_time_unix_us"
+    return flow_value_problem(flow)
+
+
+def import_id_from_headers(headers):
+    for key, value in headers or []:
+        if key == IMPORT_HEADER and value:
+            return value.decode("utf-8", "replace")
+    return None
 
 
 class StreamingDetector:

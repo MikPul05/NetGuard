@@ -32,6 +32,24 @@ def current_user():
     return data.get("username") if isinstance(data, dict) else None
 
 
+SERVICE_TOKEN = os.environ.get("DETECTOR_API_TOKEN", "")
+
+
+def is_service_request():
+    header = request.headers.get("Authorization", "")
+    return (bool(SERVICE_TOKEN) and header.startswith("Bearer ")
+            and hmac.compare_digest(header[len("Bearer "):].strip(), SERVICE_TOKEN))
+
+
+def require_admin_or_service(view):
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        if current_user() != ADMIN_USERNAME and not is_service_request():
+            return jsonify({"error": "Login required"}), 401
+        return view(*args, **kwargs)
+    return wrapper
+
+
 def require_admin(view):
     """Route decorator: answer 401 unless the request carries a valid admin token."""
     @wraps(view)

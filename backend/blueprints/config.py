@@ -4,7 +4,8 @@ import tomli_w
 import tomllib
 import os
 
-from blueprints.auth import current_user, require_admin
+from validators import validate_detection_config
+from blueprints.auth import current_user, require_admin, require_admin_or_service
 
 config_bp = Blueprint('config', __name__)
 DB_URL = os.environ["DATABASE_URL"]
@@ -28,7 +29,7 @@ DEFAULT_CONFIG = {
 }
 
 @config_bp.route('/config/detection', methods=['GET'])
-@require_admin
+@require_admin_or_service
 def get_detection_config():
     if os.path.exists(CONFIG_PATH):
         try:
@@ -41,7 +42,8 @@ def get_detection_config():
 @config_bp.route('/config/detection', methods=['PUT'])
 @require_admin
 def update_detection_config():
-    new_cfg = request.get_json() or {}
+    new_cfg = request.get_json()
+    validate_detection_config(new_cfg)
     username = current_user()   # checked by @require_admin
 
     # Write config to disk

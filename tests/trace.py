@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from common import api, compose, psql
+from common import DATA, api, compose, psql
 
 
 def grep_logs(service, needle):
@@ -9,10 +9,37 @@ def grep_logs(service, needle):
     return [l for l in (res.stdout + res.stderr).splitlines() if needle in l]
 
 
+def trace_import(import_id):
+    if not import_id.replace("-", "").isalnum():
+        sys.exit("Invalid import ID")
+    print(f"== Import {import_id}\n")
+    print("1. Importer and publisher (data/logs/imports.log)")
+    log_file = DATA / "logs" / "imports.log"
+    lines = [l for l in log_file.read_text().splitlines() if import_id in l] if log_file.exists() else []
+    for line in lines or ["   no entries"]:
+        print(f"   {line.strip()}")
+    print()
+    for step, service in (("2. Detection", "detector"), ("3. Detection (DoS)", "detector-dst"),
+                          ("4. Persistence", "consumer")):
+        print(f"{step} (service: {service})")
+        for line in grep_logs(service, import_id) or ["   no log line"]:
+            print(f"   {line.strip()}")
+        print()
+    rows = psql("SELECT d.id, d.type, d.severity, a.id FROM detections d LEFT JOIN alerts a ON a.id = d.alert_id "
+                f"WHERE d.input_source->'importIds' ? '{import_id}' ORDER BY d.timestamp")
+    print(f"5. Stored detections linked to this import: {len(rows)}")
+    for det_id, dtype, sev, alert_id in rows:
+        print(f"   {det_id} {dtype} {sev} alert #{alert_id}")
+    return 0 if lines else 1
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Trace one detection through the NetGuard pipeline")
+    parser = argparse.ArgumentParser(description="Trace one detection or one import through the NetGuard pipeline")
     parser.add_argument("detection_id", nargs="?", help="detection ID (default: latest detection)")
+    parser.add_argument("--import-id", help="trace a whole import (imp-...) instead of one detection")
     args = parser.parse_args()
+    if args.import_id:
+        sys.exit(trace_import(args.import_id))
 
     det_id = args.detection_id
     if not det_id:

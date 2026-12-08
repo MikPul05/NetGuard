@@ -147,7 +147,7 @@ def r5_duplicate_detection(report, timeout):
         "thresholds": {"uniqueDstPorts": 20},
         "input": {"file": "resilience-test"},
     }
-    compose(*tool("/tests/tools/kafka_produce.py", "detections", "--repeat", "2"),
+    compose(*tool("/tests/tools/kafka_produce.py", "detections", "--repeat", "2", "--key", record["sourceIp"]),
             input_text=json.dumps(record) + "\n")
     q_det = f"SELECT COUNT(*) FROM detections WHERE id = '{det_id}'"
     q_alert = ("SELECT COUNT(*) FROM alerts WHERE source_ip = '198.51.100.7' AND destination_ip = '198.51.100.8' "
@@ -157,7 +157,8 @@ def r5_duplicate_detection(report, timeout):
     time.sleep(2)
     dets = int(scalar(q_det) or 0)
     alerts = int(scalar(q_alert) or 0)
-    report.add("RES-06", "Duplicate detection message", "same detection published twice to 'detections'",
+    report.add("RES-06", "Duplicate detection message", "same detection published twice to 'detections' "
+               "with the detector's key (sourceIp), as a broker redelivery would",
                "1 detection, 1 alert", f"{dets} detection(s), {alerts} alert(s)",
                dets == 1 and alerts == 1 and bool(drained),
                "" if alerts <= 1 else "consumer.py inserts a new alert for every redelivered detection")
