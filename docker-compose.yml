@@ -88,17 +88,18 @@ services:
     command: ["stream-detect", "--out", "stream/detections.jsonl"]
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      NETGUARD_DETECTOR_SCOPE: source
+      NETGUARD_DETECTOR_SCOPE: all
       NETGUARD_CONFIG_TOKEN: ${DETECTOR_API_TOKEN:?DETECTOR_API_TOKEN missing - copy .env.example to .env}
       NETGUARD_CONSUMER_GROUP: netguard-detector
     deploy:
-      replicas: ${DETECTOR_REPLICAS:-2}
+      replicas: 1
     depends_on:
       kafka-init:
         condition: service_completed_successfully
     restart: unless-stopped
 
   detector-dst:
+    profiles: ["scaled"]
     <<: *netguard
     command: ["stream-detect", "--out", "stream/detections-dst.jsonl"]
     environment:
@@ -248,3 +249,4 @@ services:
 volumes:
   kafka-data:
   postgres_data:
+
