@@ -9,10 +9,45 @@ import time
 
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
-from streaming_detector import SCOPES, StreamingDetector, parse_flow_event
+from streaming_detector import SCOPES, StreamingDetector, import_id_from_headers, parse_flow_event, reject_reason
 import config_loader
 
 log = logging.getLogger("netguard.stream_detect")
+MAX_REJECT_LOGS = 20
+
+
+class ImportTracker:
+    def __init__(self, keep_seconds):
+        self.keep = keep_seconds
+        self.by_source = {}
+        self.by_destination = {}
+        self.last_prune = time.monotonic()
+
+    def add(self, flow, import_id):
+        if not import_id:
+            return
+        now = time.monotonic()
+        self.by_source.setdefault(flow.get("source_ip"), {})[import_id] = now
+        self.by_destination.setdefault(flow.get("destination_ip"), {})[import_id] = now
+        if now - self.last_prune > 30:
+            self.prune(now)
+
+    def prune(self, now):
+        for table in (self.by_source, self.by_destination):
+            for ip in list(table):
+                ids = {k: t for k, t in table[ip].items() if now - t <= self.keep}
+                if ids:
+                    table[ip] = ids
+                else:
+                    del table[ip]
+        self.last_prune = now
+
+    def lookup(self, record):
+        if record.get("sourceIp") not in (None, "multiple"):
+            ids = self.by_source.get(record["sourceIp"], {})
+        else:
+            ids = self.by_destination.get(record.get("destinationIp"), {})
+        return sorted(ids)
 
 
 def main():
@@ -51,10 +86,20 @@ def main():
         "group.id": args.group,
         "auto.offset.reset": "earliest",
         "enable.auto.commit": False,
+        "logger": logging.getLogger("netguard.kafka"),
     })
-    producer = Producer({"bootstrap.servers": args.bootstrap, "enable.idempotence": True})
-    consumer.subscribe([args.in_topic],
-                       on_assign=lambda c, ps: detector.set_partitions([p.partition for p in ps]))
+    producer = Producer({"bootstrap.servers": args.bootstrap, "enable.idempotence": True,
+                         "logger": logging.getLogger("netguard.kafka")})
+    imports = ImportTracker(args.history)
+
+    def on_assign(_consumer, partitions):
+        detector.set_partitions([p.partition for p in partitions])
+        log.info("partitions assigned (group=%s): %s", args.group, sorted(p.partition for p in partitions))
+
+    def on_revoke(_consumer, partitions):
+        log.info("partitions revoked (group=%s): %s", args.group, sorted(p.partition for p in partitions))
+
+    consumer.subscribe([args.in_topic], on_assign=on_assign, on_revoke=on_revoke)
     log.info("consuming '%s' -> producing '%s' (group=%s, scope=%s, bootstrap=%s)",
              args.in_topic, args.out_topic, args.group, args.scope, args.bootstrap)
 
@@ -74,6 +119,7 @@ def main():
 
     pending = 0          # flows received since the last detection run
     rejected = 0
+    rejected_logged = 0
     last_run = time.monotonic()
     last_msg = time.monotonic()
     dirty = False        # buffer has flows not yet evaluated with final=True
@@ -85,13 +131,21 @@ def main():
                     if msg.error().code() != KafkaError._PARTITION_EOF:
                         log.warning("consumer error: %s", msg.error())
                     continue
+                import_id = import_id_from_headers(msg.headers())
                 try:
-                    flow = parse_flow_event(json.loads(msg.value()))
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    flow = None
-                if flow is None:
+                    raw = json.loads(msg.value())
+                    reason = reject_reason(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    raw, reason = None, f"invalid JSON ({e.__class__.__name__})"
+                if reason:
                     rejected += 1
+                    rejected_logged += 1
+                    if rejected_logged <= MAX_REJECT_LOGS:
+                        log.warning("rejected message topic=%s partition=%d offset=%d import=%s: %s",
+                                    msg.topic(), msg.partition(), msg.offset(), import_id or "-", reason)
                     continue
+                flow = parse_flow_event(raw)
+                imports.add(flow, import_id)
                 detector.add(flow, msg.partition())
                 pending += 1
                 dirty = True
@@ -107,6 +161,12 @@ def main():
                     detector.set_config(new_config)
                     log.info("detection config updated from %s", args.config_url)
 
+            if rejected_logged > MAX_REJECT_LOGS:
+                log.warning("%d more rejected messages not logged individually", rejected_logged - MAX_REJECT_LOGS)
+            if rejected_logged and not pending:
+                log.info("%d message(s) rejected since the last run, %d in total", rejected_logged, rejected)
+            rejected_logged = 0
+
             idle_for = now - last_msg
             idle = dirty and idle_for >= args.idle_flush
             if not ((pending or dirty) and now - last_run >= args.interval) and not idle:
@@ -115,13 +175,16 @@ def main():
             started = time.monotonic()
             records = detector.run(final=idle, idle_us=int(idle_for * 1_000_000))
             for record in records:
+                import_ids = imports.lookup(record)
+                record.setdefault("input", {})["importIds"] = import_ids
                 value = json.dumps(record)
                 producer.produce(args.out_topic, key=record["sourceIp"], value=value)
                 if out_file:
                     out_file.write(value + "\n")
-                log.info("DETECTION %s %s -> %s score=%s methods=%s id=%s",
+                log.info("DETECTION %s %s -> %s score=%s methods=%s id=%s import=%s",
                          record["type"], record["sourceIp"], record["destinationIp"],
-                         record["score"], "+".join(record["detectionMethods"]), record["detectionId"])
+                         record["score"], "+".join(record["detectionMethods"]), record["detectionId"],
+                         ",".join(import_ids) or "-")
             producer.flush(10)
             if out_file:
                 out_file.flush()

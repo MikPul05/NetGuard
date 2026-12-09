@@ -1,5 +1,7 @@
 import os
+import ipaddress
 import json
+import logging
 import time
 import psycopg2
 from psycopg2.extras import execute_values, Json
@@ -12,6 +14,20 @@ DETECTIONS_TOPIC = os.getenv("DETECTIONS_TOPIC", "detections")
 FLOWS_TOPIC = os.getenv("FLOWS_TOPIC", "flows")
 BATCH_SIZE = 500
 FLUSH_INTERVAL_SEC = 0.5
+IMPORT_HEADER = "netguard-import-id"
+
+log = logging.getLogger("netguard.consumer")
+
+
+def import_id_of(message):
+    for key, value in message.headers or []:
+        if key == IMPORT_HEADER and value:
+            return value.decode("utf-8", "replace")
+    return None
+
+
+def where(message):
+    return f"topic={message.topic} partition={message.partition} offset={message.offset} import={import_id_of(message) or '-'}"
 
 
 def calculate_severity(score, methods):
@@ -54,8 +70,8 @@ def get_db():
     while True:
         try:
             return psycopg2.connect(DB_URL)
-        except psycopg2.OperationalError:
-            print("[Worker] Waiting for PostgreSQL database...")
+        except psycopg2.OperationalError as e:
+            log.warning("waiting for PostgreSQL: %s", str(e).strip().splitlines()[0])
             time.sleep(2)
 
 
@@ -70,17 +86,17 @@ def create_consumer():
                 enable_auto_commit=True,
                 group_id="netguard-persistence-group"
             )
-            print(f"[Worker] Subscribed to Kafka topics: '{DETECTIONS_TOPIC}', '{FLOWS_TOPIC}'")
+            log.info("subscribed to Kafka topics '%s', '%s'", DETECTIONS_TOPIC, FLOWS_TOPIC)
             return consumer
         except NoBrokersAvailable:
-            print("[Worker] Waiting for Kafka broker...")
+            log.warning("waiting for Kafka broker %s", KAFKA_BOOTSTRAP)
             time.sleep(3)
 
 
 def persist_detection(data, cur):
     det_id = data.get("detectionId")
     if not det_id:
-        return
+        raise ValueError("detection without detectionId")
 
     cur.execute("SELECT alert_id FROM detections WHERE id = %s;", (det_id,))
     existing = cur.fetchone()
@@ -121,7 +137,8 @@ def persist_detection(data, cur):
             confidence = EXCLUDED.confidence,
             score = EXCLUDED.score,
             explanation = EXCLUDED.explanation,
-            evidence = EXCLUDED.evidence;
+            evidence = EXCLUDED.evidence,
+            input_source = EXCLUDED.input_source;
     """, (
         det_id, alert_id, ts, attack_type, severity, confidence,
         score,
@@ -134,9 +151,39 @@ def persist_detection(data, cur):
         json.dumps(data.get("statisticalEvidence", {})),
         json.dumps(data.get("input", {}))
     ))
+    return alert_id, bool(existing)
+
+
+def optional_int(value):
+    return None if value is None else int(value)
+
+
+def check_flow_values(row):
+    start, duration, src, dst, sport, dport, proto, packets, size = row[:9]
+    for name, ip in (("source_ip", src), ("destination_ip", dst)):
+        try:
+            ipaddress.ip_address(ip)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} {ip!r} is not a valid IP address")
+    for name, port in (("source_port", sport), ("destination_port", dport)):
+        if port is not None and not 0 <= port <= 65535:
+            raise ValueError(f"{name} {port} is not a port number 0-65535")
+    if not 0 <= proto <= 255:
+        raise ValueError(f"protocol {proto} is not an IP protocol number 0-255")
+    if start <= 0:
+        raise ValueError(f"start_time_unix_us {start} is not positive")
+    if duration < 0:
+        raise ValueError(f"duration_us {duration} is negative")
+    if packets < 1:
+        raise ValueError(f"packet_count {packets} must be >= 1")
+    if size < 0:
+        raise ValueError(f"byte_count {size} is negative")
+    return row
 
 
 def parse_flow_tuple(data):
+    if not isinstance(data, dict):
+        raise ValueError(f"flow event is {type(data).__name__}, expected a JSON object")
     flow = data["flow"] if isinstance(data.get("flow"), dict) else data
     input_meta = data.get("input") if isinstance(data.get("input"), dict) else {}
 
@@ -154,8 +201,8 @@ def parse_flow_tuple(data):
         int(flow.get("durationUs", flow.get("duration_us", 0))),
         flow.get("sourceIp", flow.get("source_ip", "0.0.0.0")),
         flow.get("destinationIp", flow.get("destination_ip", "0.0.0.0")),
-        flow.get("sourcePort", flow.get("source_port")),
-        flow.get("destinationPort", flow.get("destination_port")),
+        optional_int(flow.get("sourcePort", flow.get("source_port"))),
+        optional_int(flow.get("destinationPort", flow.get("destination_port"))),
         int(flow.get("protocol", 6)),
         int(flow.get("packetCount", flow.get("packet_count", 1))),
         int(flow.get("byteCount", flow.get("byte_count", 64))),
@@ -182,11 +229,15 @@ def flush_flows(flow_batch, db_conn):
 
 
 def main():
-    print("[Worker] Starting NetGuard Ingestion Consumer...")
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("kafka").setLevel(logging.WARNING)
+    log.info("starting NetGuard ingestion consumer")
     db_conn = get_db()
     consumer = create_consumer()
     flow_batch = []
     last_flush = time.monotonic()
+    failed = False
 
     try:
         while True:
@@ -195,11 +246,16 @@ def main():
                 for message in messages:
                     try:
                         data = json.loads(message.value.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
+                    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                        log.warning("rejected message %s: invalid JSON (%s)", where(message), e.__class__.__name__)
                         continue
 
                     if message.topic == FLOWS_TOPIC:
-                        flow_batch.append(parse_flow_tuple(data))
+                        try:
+                            flow_batch.append(check_flow_values(parse_flow_tuple(data)))
+                        except (ValueError, TypeError, AttributeError, KeyError) as e:
+                            log.warning("rejected flow %s: %s", where(message), e)
+                            continue
                         if len(flow_batch) >= BATCH_SIZE:
                             flush_flows(flow_batch, db_conn)
                             last_flush = time.monotonic()
@@ -207,22 +263,46 @@ def main():
                     elif message.topic == DETECTIONS_TOPIC:
                         flush_flows(flow_batch, db_conn)
                         last_flush = time.monotonic()
-                        with db_conn.cursor() as cur:
-                            persist_detection(data, cur)
-                        db_conn.commit()
+                        det_id = data.get("detectionId") if isinstance(data, dict) else None
+                        try:
+                            if not isinstance(data, dict):
+                                raise ValueError(f"detection is {type(data).__name__}, expected a JSON object")
+                            with db_conn.cursor() as cur:
+                                alert_id, updated = persist_detection(data, cur)
+                            db_conn.commit()
+                        except (ValueError, TypeError, AttributeError, KeyError, psycopg2.DataError,
+                                psycopg2.IntegrityError) as e:
+                            db_conn.rollback()
+                            log.warning("rejected detection %s id=%s: %s", where(message), det_id or "-",
+                                        str(e).strip().splitlines()[0] if str(e).strip() else e.__class__.__name__)
+                            continue
+                        imports = ",".join(data.get("input", {}).get("importIds") or []) if isinstance(
+                            data.get("input"), dict) else ""
+                        log.info("%s detection %s type=%s alert=%d import=%s",
+                                 "updated" if updated else "stored", det_id, data.get("type"), alert_id,
+                                 imports or "-")
 
-            # Flush remaining flows if the flush interval has elapsed
             if flow_batch and (time.monotonic() - last_flush) >= FLUSH_INTERVAL_SEC:
                 flush_flows(flow_batch, db_conn)
                 last_flush = time.monotonic()
 
     except KeyboardInterrupt:
-        print("[Worker] Shutting down consumer...")
+        log.info("shutting down")
+    except psycopg2.Error as e:
+        failed = True
+        log.error("database error, exiting without committing Kafka offsets so %d buffered flows are "
+                  "redelivered after restart: %s", len(flow_batch), str(e).strip().splitlines()[0])
+        raise
     finally:
-        if flow_batch:
-            flush_flows(flow_batch, db_conn)
-        consumer.close()
-        db_conn.close()
+        if flow_batch and not failed:
+            try:
+                flush_flows(flow_batch, db_conn)
+            except psycopg2.Error as e:
+                failed = True
+                log.error("could not flush %d buffered flows: %s", len(flow_batch), str(e).strip().splitlines()[0])
+        consumer.close(autocommit=not failed)
+        if not db_conn.closed:
+            db_conn.close()
 
 
 if __name__ == "__main__":

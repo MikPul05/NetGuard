@@ -4,9 +4,11 @@ import json
 import math
 import subprocess
 import sys
+import threading
 import time
 
-from common import (DATA, REPORTS, Report, compose, compose_bg, group_lag, log, stack_up,
+from common import (DATA, REPORTS, Report, api, compose, compose_bg, group_assignment, group_lag, log,
+                    service_containers, stack_up,
                     topic_end_offsets, tool)
 
 DETECTOR_GROUPS = ("netguard-detector", "netguard-detector-dst")
@@ -70,6 +72,66 @@ def consumed_rate(samples, key, t_from, t_to):
     return (cb - ca) / (b["t"] - a["t"]) if b["t"] > a["t"] else None
 
 
+def failover_rows(report, args, kill, samples, gen, dets, rel_end, drained_at, base_rate):
+    if kill["at"] is None:
+        report.add("FO-01", "Detector instance killed under load (TC-25)", f"kill at {args.kill_at}s",
+                   "one instance killed", "no detector instance found", False)
+        return
+    t_kill = kill["at"]
+    report.add("FO-01", "Detector instance killed under load (TC-25, NFR04)",
+               f"docker kill {kill['victim']} at t={t_kill:.0f}s of {args.duration}s at {args.rate} flows/s",
+               "-", f"killed; restarted at t={kill['restart']:.0f}s" if kill["restart"] else "killed", None)
+
+    after = [s for s in samples if s["t"] >= t_kill]
+    takeover = kill.get("takeover")
+    report.add("FO-02", "Remaining instance takes over the partitions (NFR03, NFR04)",
+               "consumer group netguard-detector after the kill, polled every ~2 s",
+               "1 member owning all 3 partitions before the restart",
+               f"after {takeover - t_kill:.0f}s" if takeover is not None else "not observed before the restart",
+               takeover is not None,
+               "takeover waits for the Kafka session timeout of the killed consumer "
+               "(librdkafka default 45 s); its partitions are not processed until then")
+
+    lagged = [s for s in after if s["detector_lag"] is not None]
+    peak = max(lagged, key=lambda s: s["detector_lag"], default=None)
+    limit = base_rate * 3
+    recovered = next((s["t"] for s in lagged if peak and s["t"] >= peak["t"] and s["detector_lag"] <= limit), None)
+    report.add("FO-03", "Backlog recovers after the failure (TC-25)",
+               "consumer lag of the detectors after the kill", f"lag back under 3 s of input ({limit:.0f} flows)",
+               (f"peak backlog {peak['detector_lag']} at t={peak['t']:.0f}s, recovered "
+                f"{recovered - t_kill:.0f}s after the kill") if peak and recovered is not None
+               else f"not recovered (peak {peak and peak['detector_lag']})", recovered is not None)
+
+    report.add("FO-04", "No message loss (TC-25)", "consumer lag of both detector groups after the load",
+               "all published flows consumed (lag 0)",
+               f"drained {max(0, drained_at - rel_end):.0f}s after the load" if drained_at is not None
+               else "backlog left at the end", drained_at is not None)
+
+    attacks = [a for a in gen.get("attacks", []) if a["at"] - gen.get("start", 0) >= t_kill]
+    def found(a):
+        return any(d["type"] == a["type"] and d["window_start_us"] is not None
+                   and d["window_start_us"] / 1e6 <= a["at"] + 3
+                   and d["window_start_us"] / 1e6 + d["window_seconds"] >= a["at"] for d in dets)
+    hit = [a for a in attacks if found(a)]
+    missed = [a["type"] for a in attacks if not found(a)]
+    report.add("FO-05", "Attacks injected after the kill are detected (TC-25)",
+               f"{len(attacks)} attacks injected after t={t_kill:.0f}s", "all detected",
+               f"{len(hit)}/{len(attacks)} detected" + (f", missed {missed}" if missed else ""),
+               bool(attacks) and not missed,
+               "in-memory windows of the killed instance are lost; attacks overlapping the kill may be missed")
+
+    rejoined = next((s["t"] for s in samples if kill["restart"] and s["t"] >= kill["restart"]
+                     and s.get("detector_members", 0) >= 2), None)
+    report.add("FO-06", "Restarted instance rejoins (TC-25)", "docker compose up -d detector after the kill",
+               ">= 2 members again", f"after {rejoined - kill['restart']:.0f}s" if rejoined is not None
+               else "not observed", rejoined is not None)
+
+    statuses = [s.get("api_status") for s in after]
+    down = sum(1 for x in statuses if x != 200)
+    report.add("FO-07", "Platform keeps serving during the failure (NFR04)", "GET /health sampled after the kill",
+               "always 200", f"{len(statuses) - down}/{len(statuses)} samples OK", down == 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description="NetGuard performance test (NFR01, NFR02)")
     parser.add_argument("--rate", type=int, default=5000)
@@ -78,6 +140,10 @@ def main():
     parser.add_argument("--mem-abort-mb", type=int, default=4096,
                         help="stop the load if any container uses more memory than this")
     parser.add_argument("--no-up", action="store_true", help="do not run docker compose up first")
+    parser.add_argument("--kill-at", type=int, default=0,
+                        help="TC-25: kill one detector instance this many seconds into the load (0 = off)")
+    parser.add_argument("--restart-after", type=int, default=60,
+                        help="TC-25: start the killed instance again this many seconds after the kill")
     parser.add_argument("--keep-detector-state", action="store_true",
                         help="do not restart the detectors before the load (default: restart for a clean baseline)")
     args = parser.parse_args()
@@ -111,8 +177,31 @@ def main():
     samples = []
     aborted = None
     drained_at = None
+    kill = {"at": None, "victim": None, "restart": None, "takeover": None}
+
+    def watch_takeover():
+        while kill["restart"] is None and time.time() - t0 < kill["at"] + args.restart_after + 5:
+            members = group_assignment("netguard-detector")
+            if len(members) == 1 and sum(members.values()) == 3:
+                kill["takeover"] = time.time() - t0
+                return
+            time.sleep(1)
+
     while True:
         now = time.time()
+        elapsed = now - t0
+        if args.kill_at and kill["at"] is None and elapsed >= args.kill_at:
+            ids = service_containers("detector")
+            if ids:
+                kill["victim"] = ids[0][:12]
+                subprocess.run(["docker", "kill", ids[0]], capture_output=True)
+                kill["at"] = elapsed
+                log(f"KILLED detector instance {kill['victim']} at t={elapsed:.0f}s")
+                threading.Thread(target=watch_takeover, daemon=True).start()
+        if kill["at"] is not None and kill["restart"] is None and elapsed >= kill["at"] + args.restart_after:
+            compose("up", "-d", "detector", timeout=300)
+            kill["restart"] = time.time() - t0
+            log(f"RESTARTED detector instances at t={kill['restart']:.0f}s")
         stats = docker_stats(list(names))
         sample = {
             "t": now - t0,
@@ -120,6 +209,9 @@ def main():
             "detector_lag": detector_lag(),
             "persist_lag": group_lag(PERSIST_GROUP),
         }
+        if args.kill_at:
+            sample["detector_members"] = len(group_assignment("netguard-detector"))
+            sample["api_status"] = api("/health", timeout=5)[0]
         for name, (cpu, mem) in stats.items():
             svc = names.get(name, name)
             sample[f"{name}|cpu"] = cpu
@@ -149,7 +241,11 @@ def main():
     dets = json.loads((PERF_DIR / "detections.json").read_text()) if (PERF_DIR / "detections.json").exists() else []
 
     REPORTS.mkdir(parents=True, exist_ok=True)
-    report = Report("perf", f"NetGuard - Performance test ({args.rate} flows/s, {args.duration}s)")
+    if args.kill_at:
+        report = Report("failover", f"NetGuard - Failover under load (TC-25): {args.rate} flows/s, "
+                                    f"{args.duration}s, detector instance killed at {args.kill_at}s")
+    else:
+        report = Report("perf", f"NetGuard - Performance test ({args.rate} flows/s, {args.duration}s)")
     stamp = report.started.strftime("%Y%m%d-%H%M%S")
     keys = sorted({k for s in samples for k in s})
     with open(REPORTS / f"perf-samples-{stamp}.csv", "w", newline="") as f:
@@ -192,8 +288,9 @@ def main():
                "p95 <= 3000 ms",
                f"n={len(lat)}, p50={p50 and round(p50)} ms, p95={p95 and round(p95)} ms, "
                f"p99={p99 and round(p99)} ms, max={lat and round(max(lat))} ms",
-               p95 is not None and p95 <= 3000 and not aborted,
-               "latency measured from the end of the detection window (last moment its data can arrive)")
+               (p95 is not None and p95 <= 3000 and not aborted) if not args.kill_at else None,
+               "latency measured from the end of the detection window (last moment its data can arrive)"
+               + ("; NFR02 applies to the failure-free scenario, informational here" if args.kill_at else ""))
 
     by_type = {}
     for d in dets:
@@ -220,6 +317,8 @@ def main():
                    "-", f"CPU avg {sum(cpus) / len(cpus):.0f}% max {max(cpus):.0f}%, "
                         f"memory max {max(mems):.0f} MB", None)
 
+    if args.kill_at:
+        failover_rows(report, args, kill, samples, gen, dets, rel_end, drained_at, base_rate)
     report.note(f"Raw samples: tests/reports/perf-samples-{stamp}.csv; generator log: data/perf/generator.log")
     report.note("Kafka CPU includes the kafka-consumer-groups.sh calls used to sample consumer lag every few seconds.")
     report.note("Flows have event time = wall-clock time of publishing, so window end ~= time the last flow of the window was accepted.")

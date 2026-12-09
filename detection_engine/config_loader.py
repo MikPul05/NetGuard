@@ -1,6 +1,7 @@
 
 import copy
 import json
+import os
 import tomllib
 import urllib.request
 
@@ -82,7 +83,9 @@ def validate(config):
 
 def fetch(url, timeout=3.0):
     """GET the configuration JSON from the backend."""
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    token = os.environ.get("NETGUARD_CONFIG_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

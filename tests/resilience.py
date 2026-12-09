@@ -5,7 +5,7 @@ import sys
 import time
 import uuid
 
-from common import (DATA, Report, api, compose, ensure_pcap, group_assignment, group_lag, log, logs_since,
+from common import (skip_persist_backlog, DATA, Report, api, compose, ensure_pcap, group_assignment, group_lag, log, logs_since,
                     iso_now, publish_file, scalar, service_containers, stack_up, stream_pcap,
                     tool, wait_until)
 
@@ -132,6 +132,7 @@ def r4_db_restart(report, pcap, timeout):
 
 def r5_duplicate_detection(report, timeout):
     det_id = f"test-dup-{uuid.uuid4().hex[:12]}"
+    started = scalar("SELECT now()")
     record = {
         "detectionId": det_id,
         "timestamp": iso_now(),
@@ -146,17 +147,20 @@ def r5_duplicate_detection(report, timeout):
         "thresholds": {"uniqueDstPorts": 20},
         "input": {"file": "resilience-test"},
     }
-    compose(*tool("/tests/tools/kafka_produce.py", "detections", "--repeat", "2"),
+    compose(*tool("/tests/tools/kafka_produce.py", "detections", "--repeat", "2", "--key", record["sourceIp"]),
             input_text=json.dumps(record) + "\n")
     q_det = f"SELECT COUNT(*) FROM detections WHERE id = '{det_id}'"
-    q_alert = "SELECT COUNT(*) FROM alerts WHERE source_ip = '198.51.100.7' AND destination_ip = '198.51.100.8'"
+    q_alert = ("SELECT COUNT(*) FROM alerts WHERE source_ip = '198.51.100.7' AND destination_ip = '198.51.100.8' "
+               f"AND created_at >= '{started}'")
     wait_until(lambda: int(scalar(q_det) or 0) >= 1, timeout)
-    time.sleep(5)
+    drained = wait_until(lambda: group_lag(PERSIST_GROUP, "detections") == 0, timeout, 2)
+    time.sleep(2)
     dets = int(scalar(q_det) or 0)
     alerts = int(scalar(q_alert) or 0)
-    report.add("RES-06", "Duplicate detection message", "same detection published twice to 'detections'",
+    report.add("RES-06", "Duplicate detection message", "same detection published twice to 'detections' "
+               "with the detector's key (sourceIp), as a broker redelivery would",
                "1 detection, 1 alert", f"{dets} detection(s), {alerts} alert(s)",
-               dets == 1 and alerts == 1,
+               dets == 1 and alerts == 1 and bool(drained),
                "" if alerts <= 1 else "consumer.py inserts a new alert for every redelivered detection")
 
 
@@ -189,6 +193,64 @@ def r6_delayed_flows(report, timeout):
                "detected" if hit else "not detected", bool(hit))
 
 
+def snapshot():
+    counts = {t: int(scalar(f"SELECT COUNT(*) FROM {t}") or 0)
+              for t in ("flows", "alerts", "detections", "audit_logs", "evaluation_runs")}
+    status, body = api("/alerts?size=1")
+    counts["api_alerts_total"] = body.get("total") if status == 200 and isinstance(body, dict) else None
+    return counts
+
+
+def admin_config():
+    from common import API, ROOT, http
+    password = None
+    env = ROOT / ".env"
+    if env.exists():
+        for line in env.read_text().splitlines():
+            if line.startswith("ADMIN_PASSWORD="):
+                password = line.split("=", 1)[1].strip()
+    status, body, _ = http("POST", API + "/auth/login", {"username": "admin", "password": password or ""})
+    token = body.get("token") if isinstance(body, dict) else None
+    if not token:
+        return None
+    status, cfg, _ = http("GET", API + "/config/detection", headers={"Authorization": f"Bearer {token}"})
+    return cfg if status == 200 else None
+
+
+def r9_persistence(report, timeout):
+    wait_until(lambda: group_lag(PERSIST_GROUP) == 0, timeout, 2)
+    before = snapshot()
+    cfg_before = admin_config()
+
+    compose("restart", "db", timeout=300)
+    wait_until(lambda: "healthy" in compose("ps", "db", check=False).stdout, 120, 3)
+    wait_until(lambda: api("/health")[0] == 200, 60, 2)
+    after_restart = snapshot()
+    report.add("RES-09", "Data survives database restart (TC-16, F10)",
+               "row counts before/after docker compose restart db",
+               "identical counts, history queryable via API",
+               "identical" if after_restart == before else f"before={before} after={after_restart}",
+               after_restart == before and before["api_alerts_total"] is not None)
+
+    compose("up", "-d", "--force-recreate", "--wait", "db", timeout=300)
+    wait_until(lambda: api("/health")[0] == 200, 60, 2)
+    after_recreate = snapshot()
+    report.add("RES-10", "Data survives database container re-creation (TC-16, F10)",
+               "docker compose up --force-recreate db (new container, same volume)",
+               "identical counts", "identical" if after_recreate == before else
+               f"before={before} after={after_recreate}", after_recreate == before)
+
+    compose("restart", "api", timeout=300)
+    wait_until(lambda: api("/health")[0] == 200, 60, 2)
+    cfg_after = admin_config()
+    report.add("RES-11", "Detection configuration survives API restart (TC-16, F10)",
+               "GET /config/detection (admin) before/after docker compose restart api",
+               "identical configuration",
+               "identical" if cfg_before is not None and cfg_after == cfg_before else
+               f"before={'ok' if cfg_before else 'unavailable'} after={'ok' if cfg_after else 'unavailable'}",
+               cfg_before is not None and cfg_after == cfg_before)
+
+
 def main():
     parser = argparse.ArgumentParser(description="NetGuard resilience tests (NFR04)")
     parser.add_argument("--timeout", type=int, default=90)
@@ -197,6 +259,10 @@ def main():
     report = Report("resilience", "NetGuard - Resilience tests")
     stack_up()
     pcap = ensure_pcap()
+    skipped = skip_persist_backlog()
+    if skipped:
+        report.note(f"Entry condition: {skipped} unpersisted flows from an earlier load test were skipped "
+                    "(persistence consumer offsets moved to the end of the 'flows' topic).")
     steps = [
         ("consumer instance killed", lambda: r1_consumer_instance_killed(report, pcap, args.timeout)),
         ("detector instance killed", lambda: r1b_detector_instance_killed(report, pcap, args.timeout)),
@@ -205,6 +271,7 @@ def main():
         ("db restart", lambda: r4_db_restart(report, pcap, args.timeout)),
         ("duplicate detection", lambda: r5_duplicate_detection(report, args.timeout)),
         ("delayed flows", lambda: r6_delayed_flows(report, args.timeout)),
+        ("persistence", lambda: r9_persistence(report, args.timeout)),
     ]
     for name, step in steps:
         try:
